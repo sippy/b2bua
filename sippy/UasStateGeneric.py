@@ -24,18 +24,10 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from functools import partial
-
 from sippy.SipContact import SipContact
 from sippy.UaStateGeneric import UaStateGeneric
 
 class UasStateGeneric(UaStateGeneric):
-    def _delayLocalSdpUpdate(self, event, body):
-        if self.ua.should_update_local_sdp(body):
-            self.ua.on_local_sdp_change(body, partial(self.ua.delayed_local_sdp_update, event))
-            return True
-        return False
-
     def _recvEventRing(self, event, eh, contacts = None):
         scode = event.getData()
         if scode is None:
@@ -74,6 +66,4 @@ class UasStateGeneric(UaStateGeneric):
         return scode
 
     def _cancelExpireTimer(self):
-        if self.ua.expire_timer is not None:
-            self.ua.expire_timer.cancel()
-        self.ua.expire_timer = None
+        self.ua.cancelExpireTimer()

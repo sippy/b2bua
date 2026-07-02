@@ -55,13 +55,13 @@ class UasStateProgressing(UasStateGeneric):
     def _recvEventRedirect(self, event, eh):
         scode = super()._recvEventRedirect(event, eh)
         self._cancelExpireTimer()
-        self.ua.disconnect_ts = event.rtime
+        self.ua.setDisconnectTs(event.rtime)
         return (self.ua.UaStateFailed, self.ua.fail_cbs, event.rtime, event.origin, scode[0])
 
     def _recvEventFail(self, event, eh):
         scode = self._sendFailResponse(event, eh)
         self._cancelExpireTimer()
-        self.ua.disconnect_ts = event.rtime
+        self.ua.setDisconnectTs(event.rtime)
         return (self.ua.UaStateFailed, self.ua.fail_cbs, event.rtime, event.origin, scode[0])
 
     def _recvEventDisconnect(self, event, eh):
@@ -69,7 +69,7 @@ class UasStateProgressing(UasStateGeneric):
         #traceback.print_stack(file = sys.stdout)
         self.ua.sendUasResponse(500, 'Disconnected', extra_headers = eh)
         self._cancelExpireTimer()
-        self.ua.disconnect_ts = event.rtime
+        self.ua.setDisconnectTs(event.rtime)
         return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin, self.ua.last_scode)
 
     def cancel(self, rtime, req):
@@ -79,6 +79,6 @@ class UasStateProgressing(UasStateGeneric):
                 event.reason_rfc3326 = req.getHFBody('reason')
             except:
                 pass
-        self.ua.disconnect_ts = rtime
+        self.ua.setDisconnectTs(rtime)
         self.ua.changeState((self.ua.UaStateDisconnected, self.ua.disc_cbs, rtime, self.ua.origin))
         self.ua.emitEvent(event)

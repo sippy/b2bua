@@ -77,7 +77,7 @@ class UasStateUpdating(UasStateGeneric):
         req = self.ua.genRequest('BYE', extra_headers = eh)
         self.ua.newTransaction(req)
         self.ua.cancelCreditTimer()
-        self.ua.disconnect_ts = event.rtime
+        self.ua.setDisconnectTs(event.rtime)
         return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin)
 
     recv_event_handlers = {
@@ -92,7 +92,7 @@ class UasStateUpdating(UasStateGeneric):
         req = self.ua.genRequest('BYE')
         self.ua.newTransaction(req)
         self.ua.cancelCreditTimer()
-        self.ua.disconnect_ts = rtime
+        self.ua.setDisconnectTs(rtime)
         self.ua.changeState((self.ua.UaStateDisconnected, self.ua.disc_cbs, rtime, self.ua.origin))
         event = CCEventDisconnect(rtime = rtime, origin = self.ua.origin)
         if inreq is not None:

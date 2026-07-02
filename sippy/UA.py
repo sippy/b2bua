@@ -468,6 +468,31 @@ class UA(object):
             self.credit_timer.cancel()
             self.credit_timer = None
 
+    def setDisconnectTs(self, rtime):
+        if self.setup_ts is None or rtime >= self.setup_ts:
+            self.disconnect_ts = rtime
+        else:
+            self.disconnect_ts = MonoTime()
+
+    def cancelExpireTimer(self):
+        if self.expire_timer != None:
+            self.expire_timer.cancel()
+            self.expire_timer = None
+
+    def cancelNoProgressTimer(self):
+        if self.no_progress_timer != None:
+            self.no_progress_timer.cancel()
+            self.no_progress_timer = None
+            return True
+        return False
+
+    def cancelNoReplyTimer(self):
+        if self.no_reply_timer != None:
+            self.no_reply_timer.cancel()
+            self.no_reply_timer = None
+            return True
+        return False
+
     def startCreditTimer(self, rtime):
         if self.credit_time != None:
             self.credit_times[0] = rtime.getOffsetCopy(self.credit_time)

@@ -64,26 +64,22 @@ class UacStateUpdating(UaStateGeneric):
         if code >= 200 and code < 300:
             event = CCEventConnect(scode, rtime = resp.rtime, origin = self.ua.origin)
             if body is not None:
-                if self.ua.on_remote_sdp_change != None:
-                    cb_func = partial(self.ua.delayed_remote_sdp_update, event)
-                    try:
-                        body = self.ua.filter_remote_sdp(body, cb_func)
-                    except SdpHandlingErrors as e:
-                        event = CCEventFail((502, 'Bad Gateway'), rtime = resp.rtime)
-                        event.reason_rfc3326 = SipReason(protocol = 'SIP', cause = 502,
-                          reason = 'Malformed SDP Body received from downstream')
-                        disconnect_reason = SipReason(protocol = 'SIP', cause = 500,
-                          reason = 'Fatal Dialog Refresh Error')
-                        return self.updateFailed(event, bye_reason = e.getReason(),
-                          disconnect_reason = disconnect_reason)
-                    except Exception as e:
-                        event = CCEventFail((502, 'Bad Gateway'), rtime = resp.rtime)
-                        event.setWarning('Malformed SDP Body received from ' \
-                          'downstream: "%s"' % str(e))
-                        return self.updateFailed(event)
-                    if body is None:
+                try:
+                    if self._delayRemoteSdpUpdate(event, body, resp):
                         return (self.ua.UaStateConnected,)
-                self.ua.rSDP = body.getCopy()
+                except SdpHandlingErrors as e:
+                    event = CCEventFail((502, 'Bad Gateway'), rtime = resp.rtime)
+                    event.reason_rfc3326 = SipReason(protocol = 'SIP', cause = 502,
+                      reason = 'Malformed SDP Body received from downstream')
+                    disconnect_reason = SipReason(protocol = 'SIP', cause = 500,
+                      reason = 'Fatal Dialog Refresh Error')
+                    return self.updateFailed(event, bye_reason = e.getReason(),
+                      disconnect_reason = disconnect_reason)
+                except Exception as e:
+                    event = CCEventFail((502, 'Bad Gateway'), rtime = resp.rtime)
+                    event.setWarning('Malformed SDP Body received from ' \
+                      'downstream: "%s"' % str(e))
+                    return self.updateFailed(event)
             else:
                 self.ua.rSDP = None
             self.ua.equeue.append(event)
@@ -124,19 +120,22 @@ class UacStateUpdating(UaStateGeneric):
         req = self.ua.genRequest('BYE', extra_headers = bye_extra_headers)
         self.ua.newTransaction(req)
         self.ua.cancelCreditTimer()
-        self.ua.disconnect_ts = event.rtime
+        self.ua.setDisconnectTs(event.rtime)
         disconnect_event = CCEventDisconnect(rtime = event.rtime, origin = self.ua.origin)
         disconnect_event.reason_rfc3326 = disconnect_reason
         self.ua.equeue.append(disconnect_event)
         return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin)
 
-    def recvEvent(self, event):
-        if isinstance(event, CCEventDisconnect) or isinstance(event, CCEventFail) or isinstance(event, CCEventRedirect):
-            self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
-            req = self.ua.genRequest('BYE', extra_headers = event.getExtraHeaders())
-            self.ua.newTransaction(req)
-            self.ua.cancelCreditTimer()
-            self.ua.disconnect_ts = event.rtime
-            return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin)
-        #print('wrong event %s in the Updating state' % event)
-        return None
+    def _recvEventDisconnectFailRedirect(self, event, eh):
+        self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
+        req = self.ua.genRequest('BYE', extra_headers = event.getExtraHeaders())
+        self.ua.newTransaction(req)
+        self.ua.cancelCreditTimer()
+        self.ua.setDisconnectTs(event.rtime)
+        return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin)
+
+    recv_event_handlers = {
+      CCEventDisconnect: _recvEventDisconnectFailRedirect,
+      CCEventFail: _recvEventDisconnectFailRedirect,
+      CCEventRedirect: _recvEventDisconnectFailRedirect,
+    }

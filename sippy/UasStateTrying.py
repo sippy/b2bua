@@ -32,11 +32,6 @@ from sippy.Time.Timeout import TimeoutAbsMono
 class UasStateTrying(UasStateProgressing):
     sname = 'Trying(UAS)'
 
-    def _cancelNoProgressTimer(self):
-        if self.ua.no_progress_timer is not None:
-            self.ua.no_progress_timer.cancel()
-            self.ua.no_progress_timer = None
-
     def _recvEventRing(self, event, eh):
         scode = event.getData()
         if scode is not None and scode[0] == 100:
@@ -44,8 +39,7 @@ class UasStateTrying(UasStateProgressing):
         code = super()._recvEventRing(event, eh)
         if code is None:
             return None
-        if self.ua.no_progress_timer is not None:
-            self._cancelNoProgressTimer()
+        if self.ua.cancelNoProgressTimer():
             if self.ua.expire_time is not None:
                 self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
         if self.ua.p1xx_ts is None:
@@ -55,28 +49,28 @@ class UasStateTrying(UasStateProgressing):
     def _recvEventConnect(self, event, eh):
         result = super()._recvEventConnect(event, eh)
         if result is not None:
-            self._cancelNoProgressTimer()
+            self.ua.cancelNoProgressTimer()
         return result
 
     def _recvEventPreConnect(self, event, eh):
         result = super()._recvEventPreConnect(event, eh)
         if result is not None:
-            self._cancelNoProgressTimer()
+            self.ua.cancelNoProgressTimer()
         return result
 
     def _recvEventRedirect(self, event, eh):
         result = super()._recvEventRedirect(event, eh)
-        self._cancelNoProgressTimer()
+        self.ua.cancelNoProgressTimer()
         return result
 
     def _recvEventFail(self, event, eh):
         result = super()._recvEventFail(event, eh)
-        self._cancelNoProgressTimer()
+        self.ua.cancelNoProgressTimer()
         return result
 
     def _recvEventDisconnect(self, event, eh):
         result = super()._recvEventDisconnect(event, eh)
-        self._cancelNoProgressTimer()
+        self.ua.cancelNoProgressTimer()
         return result
 
     recv_event_handlers = {

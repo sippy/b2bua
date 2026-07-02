@@ -24,10 +24,7 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from functools import partial
-
 from sippy.Time.Timeout import TimeoutAbsMono
-from sippy.Time.MonoTime import MonoTime
 from sippy.UaStateGeneric import UaStateGeneric
 from sippy.CCEvents import CCEventTry, CCEventFail, CCEventRedirect, CCEventDisconnect
 from sippy.SipContact import SipContact
@@ -48,11 +45,9 @@ class UacStateIdle(UaStateGeneric):
                 self.ua.setup_ts = event.rtime
             self.ua.origin = 'callee'
             cId, callingID, calledID, body, auth, callingName = event.getData()
-            if body is not None:
-                if self.ua.should_update_local_sdp(body):
-                    self.ua.on_local_sdp_change(body, partial(self.ua.delayed_local_sdp_update, event))
-                    return None
-            else:
+            if self._delayLocalSdpUpdate(event, body):
+                return None
+            if body is None:
                 self.ua.late_media = True
             if cId == None:
                 self.ua.cId = SipCallId()
@@ -105,9 +100,6 @@ class UacStateIdle(UaStateGeneric):
                 self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
             return (self.ua.UacStateTrying,)
         if isinstance(event, CCEventFail) or isinstance(event, CCEventRedirect) or isinstance(event, CCEventDisconnect):
-            if self.ua.setup_ts is None or event.rtime >= self.ua.setup_ts:
-                self.ua.disconnect_ts = event.rtime
-            else:
-                self.ua.disconnect_ts = MonoTime()
+            self.ua.setDisconnectTs(event.rtime)
             return (self.ua.UaStateDead, self.ua.disc_cbs, event.rtime, event.origin)
         return None

@@ -99,14 +99,9 @@ class UasStateIdle(UaStateGeneric):
             self.ua.no_progress_timer = TimeoutAbsMono(self.ua.no_progress_expires, self.ua.no_progress_mtime)
         elif self.ua.expire_time != None:
             self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
-        if body is not None:
-            body = self.ua.filter_remote_sdp(body, partial(self.ua.delayed_remote_sdp_update, event))
-            if body is None:
-                self.ua.setup_ts = req.rtime
-                return (self.ua.UasStateTrying,)
-            self.ua.rSDP = body.getCopy()
-        else:
-            self.ua.rSDP = None
+        if self._delayRemoteSdpUpdate(event, body, req):
+            self.ua.setup_ts = req.rtime
+            return (self.ua.UasStateTrying,)
         self.ua.equeue.append(event)
         self.ua.setup_ts = req.rtime
         return (self.ua.UasStateTrying,)

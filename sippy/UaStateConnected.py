@@ -28,11 +28,6 @@ from functools import partial
 
 from sippy.Time.Timeout import Timeout
 from sippy.UaStateGeneric import UaStateGeneric
-from sippy.SipAlso import SipAlso
-from sippy.SipAddress import SipAddress
-from sippy.SipHeader import SipHeader
-from sippy.SipReferTo import SipReferTo
-from sippy.SipReferredBy import SipReferredBy
 from sippy.SipMaxForwards import SipMaxForwards
 from sippy.CCEvents import CCEventDisconnect, CCEventFail, CCEventRedirect, CCEventUpdate, CCEventInfo, CCEventConnect
 from sippy.SdpBody import SdpBody
@@ -93,43 +88,18 @@ class UaStateConnected(UaStateGeneric):
             event.max_forwards = req.getHFBody('max-forwards').getNum()
         except:
             pass
-        if body is not None:
-            body = self.ua.filter_remote_sdp(body, partial(self.ua.delayed_remote_sdp_update, event))
-            if body is None:
-                return (self.ua.UasStateUpdating,)
-            self.ua.rSDP = body.getCopy()
-        else:
-            self.ua.rSDP = None
+        if self._delayRemoteSdpUpdate(event, body, req):
+            return (self.ua.UasStateUpdating,)
         self.ua.equeue.append(event)
         return (self.ua.UasStateUpdating,)
-
-    def _recvRequestBye(self, req):
-        req.sendResponse(200, 'OK')
-        #print('BYE received in the Connected state, going to the Disconnected state')
-        also = self._getRequestAlso(req)
-        self.ua.cancelCreditTimer()
-        return self._disconnectFromRequest(req, also)
-
-    def _recvRequestInfo(self, req):
-        req.sendResponse(200, 'OK')
-        event = CCEventInfo(req.getBody(), rtime = req.rtime, origin = self.ua.origin)
-        try:
-            event.reason_rfc3326 = req.getHFBody('reason')
-        except:
-            pass
-        self.ua.equeue.append(event)
-        return None
-
-    def _recvRequestOptions(self, req):
-        req.sendResponse(200, 'OK')
-        return None
 
     recv_request_handlers = {
       'REFER': _recvRequestRefer,
       'INVITE': _recvRequestInvite,
-      'BYE': _recvRequestBye,
-      'INFO': _recvRequestInfo,
-      'OPTIONS': _recvRequestOptions,
+      'BYE': UaStateGeneric._recvRequestBye,
+      'INFO': UaStateGeneric._recvRequestInfo,
+      'OPTIONS': UaStateGeneric._recvRequestOptions,
+      'UPDATE': UaStateGeneric._recvRequestOptions,
     }
 
     def recvACK(self, req):
@@ -154,38 +124,6 @@ class UaStateConnected(UaStateGeneric):
         self.ua.equeue.append(event)
         return None
 
-    def _recvEventDisconnectFailRedirect(self, event, eh, redirect = None):
-        #print('event', event, 'received in the Connected state sending BYE')
-        if redirect is not None and self.ua.useRefer:
-            req = self.ua.genRequest('REFER', extra_headers = eh)
-            also = SipReferTo(address = redirect)
-            req.appendHeader(SipHeader(name = 'refer-to', body = also))
-            rby = SipReferredBy(address = SipAddress(url = self.ua.lUri.getUrl()))
-            req.appendHeader(SipHeader(name = 'referred-by', body = rby))
-            self.ua.newTransaction(req, resp_cb = self.rComplete)
-        else:
-            req = self.ua.genRequest('BYE', extra_headers = eh)
-            if redirect is not None:
-                also = SipAlso(address = redirect)
-                req.appendHeader(SipHeader(name = 'also', body = also))
-            self.ua.newTransaction(req)
-        self.ua.cancelCreditTimer()
-        self.ua.disconnect_ts = event.rtime
-        return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin)
-
-    def _recvEventDisconnect(self, event, eh):
-        return self._recvEventDisconnectFailRedirect(event, eh, event.getData())
-
-    def _recvEventFail(self, event, eh):
-        return self._recvEventDisconnectFailRedirect(event, eh)
-
-    def _recvEventRedirect(self, event, eh):
-        redirect = None
-        redirects = event.getData()
-        if redirects is not None:
-            redirect = redirects[0]
-        return self._recvEventDisconnectFailRedirect(event, eh, redirect)
-
     def _recvEventUpdate(self, event, eh):
         body = event.getData()
         fake_laddr = (('127.0.0.1', None), None)
@@ -198,19 +136,7 @@ class UaStateConnected(UaStateGeneric):
                 self.ua.equeue.append(CCEventConnect((200, 'OK', None), rtime = event.rtime, \
                   origin = event.origin))
             return None
-        try:
-            if self.ua.should_update_local_sdp(body):
-                self.ua.on_local_sdp_change(body, partial(self.ua.delayed_local_sdp_update, event))
-                return None
-        except SdpHandlingErrors as e:
-            event = CCEventFail((e.code, e.msg), rtime = event.rtime)
-            event.reason_rfc3326 = e.getReason()
-            self.ua.equeue.append(event)
-            return None
-        except Exception as e:
-            event = CCEventFail((400, 'Malformed SDP Body'), rtime = event.rtime)
-            event.setWarning(str(e))
-            self.ua.equeue.append(event)
+        if self._delayLocalSdpUpdate(event, body, handle_errors = True):
             return None
         if event.max_forwards is not None:
             if event.max_forwards <= 0:
@@ -225,21 +151,12 @@ class UaStateConnected(UaStateGeneric):
         self.ua.newUacTransaction(req, req_extra_headers = eh)
         return (self.ua.UacStateUpdating,)
 
-    def _recvEventInfo(self, event, eh):
-        body = event.getData()
-        req = self.ua.genRequest('INFO', body, extra_headers = eh)
-        self.ua.newTransaction(req)
-        return None
-
     def _recvEventConnect(self, event, eh):
         if self.ua.pending_tr is None:
             return None
-        if self.ua.expire_timer is not None:
-            self.ua.expire_timer.cancel()
-            self.ua.expire_timer = None
+        self.ua.cancelExpireTimer()
         code, reason, body = event.getData()
-        if self.ua.should_update_local_sdp(body):
-            self.ua.on_local_sdp_change(body, partial(self.ua.delayed_local_sdp_update, event))
+        if self._delayLocalSdpUpdate(event, body):
             return None
         self.ua.cancelCreditTimer() # prevent timer leak on body-less re-INVITE
         self.ua.startCreditTimer(event.rtime)
@@ -253,11 +170,11 @@ class UaStateConnected(UaStateGeneric):
         return None
 
     recv_event_handlers = {
-      CCEventDisconnect: _recvEventDisconnect,
-      CCEventFail: _recvEventFail,
-      CCEventRedirect: _recvEventRedirect,
+      CCEventDisconnect: UaStateGeneric._recvEventDisconnect,
+      CCEventFail: UaStateGeneric._recvEventFail,
+      CCEventRedirect: UaStateGeneric._recvEventRedirect,
       CCEventUpdate: _recvEventUpdate,
-      CCEventInfo: _recvEventInfo,
+      CCEventInfo: UaStateGeneric._recvEventInfo,
       CCEventConnect: _recvEventConnect,
     }
 
@@ -310,10 +227,4 @@ class UaStateConnected(UaStateGeneric):
         if self.ua.pending_tr != None:
             self.ua.global_config['_sip_tm'].sendACK(self.ua.pending_tr)
             self.ua.pending_tr = None
-        if self.ua.expire_timer != None:
-            self.ua.expire_timer.cancel()
-            self.ua.expire_timer = None
-
-    def rComplete(self, resp):
-        req = self.ua.genRequest('BYE')
-        self.ua.newTransaction(req)
+        self.ua.cancelExpireTimer()

@@ -24,7 +24,15 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from sippy.CCEvents import CCEventDisconnect
+from functools import partial
+
+from sippy.CCEvents import CCEventDisconnect, CCEventFail, CCEventInfo, CCEventRedirect
+from sippy.Exceptions.SdpParseError import SdpHandlingErrors
+from sippy.SipAlso import SipAlso
+from sippy.SipAddress import SipAddress
+from sippy.SipHeader import SipHeader
+from sippy.SipReferTo import SipReferTo
+from sippy.SipReferredBy import SipReferredBy
 
 class UaStateGeneric(object):
     sname = 'Generic'
@@ -65,8 +73,128 @@ class UaStateGeneric(object):
             except:
                 pass
         self.ua.equeue.append(event)
-        self.ua.disconnect_ts = req.rtime
+        self.ua.setDisconnectTs(req.rtime)
         return (self.ua.UaStateDisconnected, self.ua.disc_cbs, req.rtime, self.ua.origin)
+
+    def _delayLocalSdpUpdate(self, event, body, handle_errors = False, callback = None):
+        if body is None or self.ua.on_local_sdp_change is None:
+            return False
+        if not self.ua.should_update_local_sdp(body):
+            return False
+        if callback is None:
+            callback = partial(self.ua.delayed_local_sdp_update, event)
+        try:
+            body = self.ua.on_local_sdp_change(body, callback)
+        except SdpHandlingErrors as e:
+            if not handle_errors:
+                raise
+            event = CCEventFail((e.code, e.msg), rtime = event.rtime)
+            event.reason_rfc3326 = e.getReason()
+            self.ua.equeue.append(event)
+            return True
+        except Exception as e:
+            if not handle_errors:
+                raise
+            event = CCEventFail((400, 'Malformed SDP Body'), rtime = event.rtime)
+            event.setWarning(str(e))
+            self.ua.equeue.append(event)
+            return True
+        return body is None
+
+    def _delayRemoteSdpUpdate(self, event, body, msg, handle_errors = False, callback = None):
+        if body is None:
+            self.ua.rSDP = None
+            return False
+        if self.ua.on_remote_sdp_change is not None:
+            if callback is None:
+                callback = partial(self.ua.delayed_remote_sdp_update, event)
+            try:
+                body = self.ua.filter_remote_sdp(body, callback)
+            except SdpHandlingErrors as e:
+                if not handle_errors:
+                    raise
+                event = CCEventFail((e.code, e.msg), rtime = event.rtime)
+                event.reason_rfc3326 = e.getReason()
+                self.ua.equeue.append(event)
+                return True
+            except Exception as e:
+                if not handle_errors:
+                    raise
+                event = CCEventFail((400, 'Malformed SDP Body'), rtime = event.rtime)
+                event.setWarning(str(e))
+                self.ua.equeue.append(event)
+                return True
+            if body is None:
+                return True
+        self.ua.rSDP = body.getCopy()
+        return False
+
+    def _recvRequestInvitePending(self, req):
+        req.sendResponse(491, 'Request Pending')
+        return None
+
+    def _recvRequestBye(self, req):
+        req.sendResponse(200, 'OK')
+        #print('BYE received in the Connected state, going to the Disconnected state')
+        also = self._getRequestAlso(req)
+        self.ua.cancelCreditTimer()
+        return self._disconnectFromRequest(req, also)
+
+    def _recvRequestInfo(self, req):
+        req.sendResponse(200, 'OK')
+        event = CCEventInfo(req.getBody(), rtime = req.rtime, origin = self.ua.origin)
+        try:
+            event.reason_rfc3326 = req.getHFBody('reason')
+        except:
+            pass
+        self.ua.equeue.append(event)
+        return None
+
+    def _recvRequestOptions(self, req):
+        req.sendResponse(200, 'OK')
+        return None
+
+    def _recvEventDisconnectFailRedirect(self, event, eh, redirect = None):
+        #print('event', event, 'received in the Connected state sending BYE')
+        if redirect is not None and self.ua.useRefer:
+            req = self.ua.genRequest('REFER', extra_headers = eh)
+            also = SipReferTo(address = redirect)
+            req.appendHeader(SipHeader(name = 'refer-to', body = also))
+            rby = SipReferredBy(address = SipAddress(url = self.ua.lUri.getUrl()))
+            req.appendHeader(SipHeader(name = 'referred-by', body = rby))
+            self.ua.newTransaction(req, resp_cb = self.rComplete)
+        else:
+            req = self.ua.genRequest('BYE', extra_headers = eh)
+            if redirect is not None:
+                also = SipAlso(address = redirect)
+                req.appendHeader(SipHeader(name = 'also', body = also))
+            self.ua.newTransaction(req)
+        self.ua.cancelCreditTimer()
+        self.ua.setDisconnectTs(event.rtime)
+        return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin)
+
+    def _recvEventDisconnect(self, event, eh):
+        return self._recvEventDisconnectFailRedirect(event, eh, event.getData())
+
+    def _recvEventFail(self, event, eh):
+        return self._recvEventDisconnectFailRedirect(event, eh)
+
+    def _recvEventRedirect(self, event, eh):
+        redirect = None
+        redirects = event.getData()
+        if redirects is not None:
+            redirect = redirects[0]
+        return self._recvEventDisconnectFailRedirect(event, eh, redirect)
+
+    def _recvEventInfo(self, event, eh):
+        body = event.getData()
+        req = self.ua.genRequest('INFO', body, extra_headers = eh)
+        self.ua.newTransaction(req)
+        return None
+
+    def rComplete(self, resp):
+        req = self.ua.genRequest('BYE')
+        self.ua.newTransaction(req)
 
     def cancel(self, rtime, req):
         return None
