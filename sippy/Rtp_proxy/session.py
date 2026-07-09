@@ -94,10 +94,10 @@ class Rtp_proxy_session(object):
         self.callee = _rtpps_side('callee')
 
     def version(self, result_callback):
-        self.rtp_proxy_client.send_command('V', self.version_result, result_callback)
+        self.rtp_proxy_client.send_command('V', result_callback)
 
     def version_result(self, result, result_callback, ex=None):
-        result_callback(result)
+        result_callback(result, ex=ex)
 
     def play_caller(self, prompt_name, times = 1, result_callback = None, index = 0):
         return self.caller._play(self, prompt_name, times, result_callback, index)
@@ -137,13 +137,17 @@ class Rtp_proxy_session(object):
             return
         first_stage(result='dummy', rtpps=None)
 
-    def _start_recording_a(self, make_command, next_stage, result, rtpps):
+    def _start_recording_a(self, make_command, next_stage, result, rtpps, ex = None):
+        if ex is not None:
+            return next_stage(None, ex = ex)
         if result is None:
             return next_stage(None)
         command = make_command('a')
         return self.rtpp_seq.send_command(command, next_stage)
 
-    def _start_recording_o(self, make_command, result_callback, result):
+    def _start_recording_o(self, make_command, result_callback, result, ex = None):
+        if ex is not None:
+            return result_callback(None, ex = ex)
         if result is None:
             return result_callback(None)
         command = make_command('o')
@@ -166,10 +170,10 @@ class Rtp_proxy_session(object):
         self.rtpp_seq.delete()
 
     def on_caller_sdp_change(self, sdp_body, result_callback):
-        self.caller._on_sdp_change(self, sdp_body, result_callback)
+        return self.caller._on_sdp_change(self, sdp_body, result_callback)
 
     def on_callee_sdp_change(self, sdp_body, result_callback):
-        self.callee._on_sdp_change(self, sdp_body, result_callback)
+        return self.callee._on_sdp_change(self, sdp_body, result_callback)
 
     def stats(self, result_callback, index = 0, *callback_parameters):
         command = 'Q %s %s %s' % ('%s-%d' % (self.call_id, index), self.from_tag, self.to_tag)

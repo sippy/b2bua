@@ -45,16 +45,16 @@ class Rtp_proxy_cmd_sequencer(object):
         self.inflight = (command, result_callback, callback_parameters)
         self.rtp_proxy_client.send_command(command, self.result_callback)
 
-    def result_callback(self, result, ex=None):
+    def result_callback(self, result, ex = None):
         if ex is not None:
-            dump_exception('Rtp_proxy_cmd_sequencer: unhandled exception I/O RTPproxy')
+            dump_exception('Rtp_proxy_cmd_sequencer: unhandled exception I/O RTPproxy', ex = ex)
         command, result_callback, callback_parameters = self.inflight
         self.inflight = None
         if self.rtp_proxy_client != None and len(self.comqueue) > 0:
             self.inflight = self.comqueue.pop(0)
             self.rtp_proxy_client.send_command(self.inflight[0], self.result_callback)
         if result_callback != None:
-            result_callback(result, *callback_parameters)
+            result_callback(result, *callback_parameters, ex = ex)
         if self.deleted:
             self.delete()
             return

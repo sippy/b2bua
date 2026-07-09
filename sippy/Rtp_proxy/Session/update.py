@@ -24,13 +24,15 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from typing import Callable, Optional
+
 from sippy.Exceptions.RtpProxyError import RtpProxyError
 
 class update_params():
     rtpps = None
     remote_ip = '0.0.0.0'
     remote_port = 0
-    result_callback:callable = None
+    result_callback: Optional[Callable[..., object]] = None
     options = ''
     index = 0
     atype = 'IP4'
@@ -39,17 +41,22 @@ class update_params():
     def __init__(self):
         self.subcommands = []
 
-    def process_rtpp_result(self, result):
-        if result == None:
-            ex = RtpProxyError(f'RTPProxy errored')
-            self.result_callback(None, self.rtpps, ex=ex)
+    def _dispatch_result(self, result, **kwargs):
+        assert callable(self.result_callback)
+        # pylint: disable=not-callable
+        return self.result_callback(result, self.rtpps, **kwargs)
+
+    def process_rtpp_result(self, result, ex = None):
+        if result is None or ex is not None:
+            _ex = ex if ex is not None else RtpProxyError('RTPProxy errored')
+            self._dispatch_result(None, ex = _ex)
             return
         result = result.rstrip()
         t0 = result.split('&&', 1)
         t1 = t0[0].split()
         if t1[0][0] == 'E':
             ex = RtpProxyError(f'RTPProxy errored: {t1[0]}')
-            self.result_callback(None, self.rtpps, ex=ex)
+            self._dispatch_result(None, ex=ex)
             return
         ur = update_result()
         if len(self.subcommands) > 0:
@@ -62,7 +69,7 @@ class update_params():
             expected = sum(len(sc.commands) for sc in self.subcommands)
             if actual > expected:
                 ex = RtpProxyError(f'RTPProxy errored: too many results, {actual=}, {expected=}')
-                self.result_callback(None, self.rtpps, ex=ex)
+                self._dispatch_result(None, ex=ex)
                 return None
             if actual > 0 and subc_ress[-1] == '-1':
                 foff = len(subc_ress)
@@ -71,7 +78,7 @@ class update_params():
                         foff -= len(subc.commands)
                         continue
                     ex = RtpProxyError(f'RTPProxy errored: {subc.commands[foff - 1]}: {subc_ress[-1]}')
-                    self.result_callback(None, self.rtpps, ex=ex)
+                    self._dispatch_result(None, ex=ex)
                     return None
             if actual < expected:
                 subc_ress.extend(['0',] * (expected - actual))
@@ -79,7 +86,7 @@ class update_params():
                 results = subc_ress[:len(subc.commands)]
                 ex = subc.handle_results(results, ur)
                 if ex is not None:
-                    self.result_callback(None, self.rtpps, ex=ex)
+                    self._dispatch_result(None, ex=ex)
                     return None
                 subc_ress = subc_ress[len(subc.commands):]
                 if len(subc_ress) == 0:
@@ -87,7 +94,7 @@ class update_params():
         ur.rtpproxy_port = int(t1[0])
         if ur.rtpproxy_port == 0:
             ex = RtpProxyError(f'RTPProxy errored: bad port: {t1[0]}')
-            self.result_callback(None, self.rtpps, ex=ex)
+            self._dispatch_result(None, ex=ex)
             return None
         ur.family = 'IP4'
         if len(t1) > 1:
@@ -104,7 +111,7 @@ class update_params():
             ur.sendonly = True
         else:
             ur.sendonly = False
-        self.result_callback(ur, self.rtpps)
+        self._dispatch_result(ur)
         self.result_callback = None
         return ur
 

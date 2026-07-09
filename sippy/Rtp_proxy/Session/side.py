@@ -108,13 +108,18 @@ class _rtpps_side(object):
         else:
             return rtpps.caller
 
-    def update_result(self, result, up):
+    def update_result(self, result, up, ex = None):
         #print('%s.update_result(%s)' % (id(self), result))
         self.session_exists = True
-        ur = up.process_rtpp_result(result)
-        self.rinfo_hst.append(ur)
+        ur = up.process_rtpp_result(result, ex)
+        if ur is not None:
+            self.rinfo_hst.append(ur)
 
-    def __play(self, prompt_name, times, result_callback, index, result, rtpps):
+    def __play(self, prompt_name, times, result_callback, index, result, rtpps, ex = None):
+        if ex is not None:
+            if result_callback is not None:
+                result_callback(None, ex = ex)
+            return
         from_tag, to_tag = self.gettags(rtpps)
         command = 'P%d %s %s %s %s %s' % (times, '%s-%d' % (rtpps.call_id, index), prompt_name, self.codecs, from_tag, to_tag)
         rtpps.rtpp_seq.send_command(command, result_callback)
@@ -146,10 +151,11 @@ class _rtpps_side(object):
         try:
             sdp_body.parse()
         except Exception as exception:
-            is_spe = isinstance(exception, SdpParseError)
-            if not is_spe:
+            if not isinstance(exception, SdpParseError):
                 dump_exception('can\'t parse SDP body', extra = sdp_body.content)
-            raise SdpParseError(f'{exception}') from exception if not is_spe else exception
+                exception = SdpParseError(str(exception))
+            result_callback(None, ex=exception)
+            return
         sdp_bc = sdp_body.content
         if not isinstance(sdp_bc, SdpBody):
             sdp_body.needs_update = False
@@ -200,7 +206,8 @@ class _rtpps_side(object):
 
         if ur == None:
             sdp_body.needs_update = False
-            if ex is None: ex = RtpProxyError("RTPProxy errored")
+            if ex is None:
+                ex = RtpProxyError("RTPProxy errored")
             result_callback(None, ex=ex)
             return
 
@@ -252,7 +259,11 @@ class _rtpps_side(object):
             return
         self.__copy(remote_ip, remote_port, result_callback, index, None, rtpps)
 
-    def __copy(self, remote_ip, remote_port, result_callback, index, result, rtpps):
+    def __copy(self, remote_ip, remote_port, result_callback, index, result, rtpps, ex = None):
+        if ex is not None:
+            if result_callback is not None:
+                result_callback(None, ex = ex)
+            return
         from_tag, to_tag = self.gettags(rtpps)
         command = 'C %s udp:%s:%d %s %s' % ('%s-%d' % (rtpps.call_id, index), remote_ip, remote_port, from_tag, to_tag)
         rtpps.rtpp_seq.send_command(command, result_callback)

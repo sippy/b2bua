@@ -36,8 +36,11 @@ class StdException(Exception):
         pin_exception(self, 2)
         super(StdException, self).__init__(*args)
 
-def dump_exception(msg, f = sys.stdout, extra = None):
-    exc_type, exc_value, exc_traceback = sys.exc_info()
+def dump_exception(msg, f = sys.stdout, extra = None, *, ex = None):
+    if ex is None:
+        exc_type, exc_value, exc_traceback = sys.exc_info()
+    else:
+        exc_type, exc_value, exc_traceback = type(ex), ex, ex.__traceback__
     if isinstance(exc_value, StdException):
         cus_traceback = exc_value.traceback
     else:
