@@ -722,7 +722,7 @@ class SipTransactionManager(object):
             tid = resp.getTId(wBRN = True)
             t = self.tserver[tid]
         if t.state not in (TRYING, RINGING) and not retrans:
-            raise ValueError('BUG: attempt to send reply on already finished transaction!!!')
+            raise ValueError(f'BUG: attempt to send reply on already finished transaction: {tid=} {t.state=}')
         scode = resp.getSCode()[0]
         toHF = resp.getHFBody('to')
         if scode > 100 and toHF.getTag() == None:
@@ -854,7 +854,7 @@ class SipTransactionManager(object):
             # Upper layer has called sendACK earlier than we generated response
             t.uack = False
             return
-        assert t.state == UACK and getattr(t, 'teG', None) is not None, \
+        assert t.state == UACK and t.teG is not None, \
           f'BUG: sendACK() wrong state: {t.state=}'
         if t.teG != None:
             t.teG.cancel()

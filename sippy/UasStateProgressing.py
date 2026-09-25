@@ -24,7 +24,6 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from sippy.CCEvents import CCEventDisconnect
 from sippy.UasStateGeneric import UasStateGeneric
 
 class UasStateProgressing(UasStateGeneric):
@@ -73,12 +72,10 @@ class UasStateProgressing(UasStateGeneric):
         return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin, self.ua.last_scode)
 
     def cancel(self, rtime, req):
-        event = CCEventDisconnect(rtime = rtime, origin = self.ua.origin)
-        if req is not None:
-            try:
-                event.reason_rfc3326 = req.getHFBody('reason')
-            except:
-                pass
-        self.ua.setDisconnectTs(rtime)
-        self.ua.changeState((self.ua.UaStateDisconnected, self.ua.disc_cbs, rtime, self.ua.origin))
+        nsev = self._cancel(rtime, req)
+        if nsev is None:
+            return
+        newstate, event = nsev
+        self._cancelExpireTimer()
+        self.ua.changeState(newstate)
         self.ua.emitEvent(event)

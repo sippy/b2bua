@@ -411,7 +411,7 @@ class TestBodylessReinviteRawSdp(TestUacSdpCallbackBase):
     def test_bodyless_reinvite_raw_sdp_hold_edit(self):
         rbody = MsgBody(RAW_SDP_B, _ct('application/sdp'))
         ua, tm, events = self._make_uas(rbody)
-        rval = ua.state.recvRequest(make_reinvite(tm, ua))
+        rval = ua.state.recvRequest(make_reinvite(tm, ua), FakeTr())
         # The 100 Trying was sent; no final response yet (the refresh
         # goes through the normal Updating path).
         self.assertEqual([r.getSCode()[0] for r in tm.responses], [100])
@@ -431,7 +431,7 @@ class TestBodylessReinviteRawSdp(TestUacSdpCallbackBase):
 
     def test_bodyless_reinvite_no_prior_sdp_answers_488(self):
         ua, tm, events = self._make_uas(None)
-        rval = ua.state.recvRequest(make_reinvite(tm, ua))
+        rval = ua.state.recvRequest(make_reinvite(tm, ua), FakeTr())
         self.assertIsNone(rval, 'stay Connected')
         self.assertEqual([r.getSCode()[0] for r in tm.responses],
                          [100, 488])
@@ -445,7 +445,7 @@ class TestBodylessReinviteRawSdp(TestUacSdpCallbackBase):
     def test_bodyless_reinvite_opaque_body_answers_488(self):
         rbody = MsgBody(OPAQUE_B, _ct('application/octet-stream'))
         ua, tm, events = self._make_uas(rbody)
-        rval = ua.state.recvRequest(make_reinvite(tm, ua))
+        rval = ua.state.recvRequest(make_reinvite(tm, ua), FakeTr())
         self.assertIsNone(rval,
                           'an opaque remote body cannot be put on hold')
         self.assertEqual([r.getSCode()[0] for r in tm.responses],
@@ -459,7 +459,7 @@ class TestBodylessReinviteRawSdp(TestUacSdpCallbackBase):
         before the raw-SDP change."""
         body = MsgBody(RAW_SDP_TEXT, _ct('application/sdp'))
         ua, tm, events = self._make_uas(body)
-        rval = ua.state.recvRequest(make_reinvite(tm, ua))
+        rval = ua.state.recvRequest(make_reinvite(tm, ua), FakeTr())
         self.assertIsNotNone(rval)
         self.assertIs(rval[0], ua.UasStateUpdating)
         ebody = ua.equeue[0].getData()

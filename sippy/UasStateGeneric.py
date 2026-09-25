@@ -24,17 +24,37 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from functools import partial
+
 from sippy.SipContact import SipContact
 from sippy.UaStateGeneric import UaStateGeneric
+from sippy.CCEvents import CCEventFail, CCEventDisconnect
+from sippy.SipReason import SipReason
+from sippy.Exceptions.SdpParseError import SdpHandlingErrors
 
 class UasStateGeneric(UaStateGeneric):
+    def _localMediaFailure(self, event, body, ex, **kwa):
+        if self.ua is None or self.ua.state != self:
+            return
+        resp = (502, 'Bad Gateway')
+        er = ex.getReason() if isinstance(ex, SdpHandlingErrors) else None
+        ievent = CCEventFail(resp, rtime = event.rtime, origin = self.ua.origin)
+        ievent.reason_rfc3326 = SipReason(protocol = 'SIP', cause = 502,
+          reason = 'Media Negotiation Failure')
+        oevent = CCEventDisconnect(rtime = event.rtime, origin = self.ua.origin)
+        oevent.reason_rfc3326 = er
+        newstate = self._recvEventFail(ievent, None)
+        self.ua.changeState(newstate)
+        self.ua.emitEvent(oevent)
+
     def _recvEventRing(self, event, eh, contacts = None):
         scode = event.getData()
         if scode is None:
             code, reason, body = (180, 'Ringing', None)
         else:
             code, reason, body = scode
-            if self._delayLocalSdpUpdate(event, body):
+            event.on_media_failure = partial(self._localMediaFailure, event)
+            if self.procLocalSdpUpdate(event, body):
                 return None
         self.ua.lSDP = body
         self.ua.sendUasResponse(code, reason, body, contacts, extra_headers = eh)
@@ -42,7 +62,8 @@ class UasStateGeneric(UaStateGeneric):
 
     def _getConnectData(self, event):
         code, reason, body = event.getData()
-        if self._delayLocalSdpUpdate(event, body):
+        event.on_media_failure = partial(self._localMediaFailure, event)
+        if self.procLocalSdpUpdate(event, body):
             return None
         self.ua.lSDP = body
         return (code, reason, body)
@@ -67,3 +88,16 @@ class UasStateGeneric(UaStateGeneric):
 
     def _cancelExpireTimer(self):
         self.ua.cancelExpireTimer()
+
+    def _cancel(self, rtime, req):
+        if self.ua is None or self.ua.state != self:
+            return None
+        self.ua.setDisconnectTs(rtime)
+        newstate = (self.ua.UaStateDisconnected, self.ua.disc_cbs, rtime, self.ua.origin)
+        event = CCEventDisconnect(rtime = rtime, origin = self.ua.origin)
+        if req is not None:
+            try:
+                event.reason_rfc3326 = req.getHFBody('reason')
+            except:
+                pass
+        return (newstate, event)

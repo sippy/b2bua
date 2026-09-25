@@ -24,6 +24,8 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from functools import partial
+
 from sippy.Time.Timeout import TimeoutAbsMono
 from sippy.UaStateGeneric import UaStateGeneric
 from sippy.CCEvents import CCEventTry, CCEventFail, CCEventRedirect, CCEventDisconnect
@@ -39,13 +41,21 @@ from sippy.SipHeader import SipHeader
 class UacStateIdle(UaStateGeneric):
     sname = 'Idle(UAC)'
 
+    def _localMediaFailure(self, event, *a, **kwa):
+        if self.ua is None or self.ua.state != self:
+            return
+        self.ua.setDisconnectTs(event.rtime)
+        super()._localMediaFailure(event, *a, **kwa)
+
     def recvEvent(self, event):
         if isinstance(event, CCEventTry):
             if self.ua.setup_ts is None:
                 self.ua.setup_ts = event.rtime
             self.ua.origin = 'callee'
             cId, callingID, calledID, body, auth, callingName = event.getData()
-            if self._delayLocalSdpUpdate(event, body):
+            ds = (self.ua.UaStateFailed, self.ua.fail_cbs, event.rtime, event.origin)
+            event.on_media_failure = partial(self._localMediaFailure, event, newstate = ds)
+            if self.procLocalSdpUpdate(event, body):
                 return None
             if body is None:
                 self.ua.late_media = True

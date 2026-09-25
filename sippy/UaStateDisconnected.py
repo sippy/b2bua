@@ -36,7 +36,7 @@ class UaStateDisconnected(UaStateGeneric):
         ua.on_remote_sdp_change = None
         Timeout(self.goDead, ua.godead_timeout)
 
-    def recvRequest(self, req):
+    def recvRequest(self, req, sip_t):
         if req.getMethod() == 'BYE':
             #print('BYE received in the Disconnected state')
             req.sendResponse(200, 'OK')

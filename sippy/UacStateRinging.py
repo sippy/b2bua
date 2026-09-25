@@ -34,8 +34,6 @@ class UacStateRinging(UacStateProgressing):
     def _recvProvisionalResponse(self, resp, tr, body, code, scode):
         rval = super()._recvProvisionalResponse(resp, tr, body, code, scode)
         if rval:
-            if self.ua.p1xx_ts == None:
-                self.ua.p1xx_ts = resp.rtime
             for ring_cb in self.ua.ring_cbs:
                 ring_cb(self.ua, resp.rtime, self.ua.origin, code)
         return rval

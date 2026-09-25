@@ -26,7 +26,7 @@
 
 from functools import partial
 
-from sippy.CCEvents import CCEventDisconnect, CCEventFail, CCEventInfo, CCEventRedirect
+from sippy.CCEvents import CCEventDisconnect, CCEventFail, CCEventInfo, CCEventRedirect, CCEventUpdate
 from sippy.Exceptions.SdpParseError import SdpHandlingErrors
 from sippy.SipAlso import SipAlso
 from sippy.SipAddress import SipAddress
@@ -45,9 +45,12 @@ class UaStateGeneric(object):
     def __init__(self, ua):
         self.ua = ua
 
-    def recvRequest(self, req):
-        handler = self.recv_request_handlers.get(req.getMethod())
+    def recvRequest(self, req, sip_t):
+        method = req.getMethod()
+        handler = self.recv_request_handlers.get(method)
         if handler is not None:
+            if method == 'INVITE':
+                return handler(self, req, sip_t)
             return handler(self, req)
         return None
 
@@ -59,6 +62,39 @@ class UaStateGeneric(object):
         if handler is not None:
             return handler(self, event, event.getExtraHeaders())
         return None
+
+    def _handleMediaFailure(self, event, body, callback, ex):
+        for h in (x for x in (event.on_media_failure, callback) if x is not None):
+            h(body, ex = ex)
+            return True
+        raise ex
+
+    def procLocalSdpUpdate(self, event, body, callback = None):
+        if body is None or self.ua.on_local_sdp_change is None:
+            return False
+        if not self.ua.should_update_local_sdp(body):
+            return False
+        cb = partial(self.ua.delayed_local_sdp_update, event) if callback is None else callback
+        try:
+            body = self.ua.on_local_sdp_change(body, cb)
+        except Exception as e:
+            return self._handleMediaFailure(event, body, callback, e)
+        return body is None
+
+    def procRemoteSdpUpdate(self, event, body, msg, callback = None):
+        if body is None:
+            self.ua.rSDP = None
+            return False
+        if self.ua.on_remote_sdp_change is not None:
+            cb = partial(self.ua.delayed_remote_sdp_update, event) if callback is None else callback
+            try:
+                body = self.ua.filter_remote_sdp(body, cb)
+            except Exception as e:
+                return self._handleMediaFailure(event, body, callback, e)
+            if body is None:
+                return True
+        self.ua.rSDP = body.getCopy()
+        return False
 
     def _getRequestAlso(self, req):
         if req.countHFs('also') > 0:
@@ -76,60 +112,7 @@ class UaStateGeneric(object):
         self.ua.setDisconnectTs(req.rtime)
         return (self.ua.UaStateDisconnected, self.ua.disc_cbs, req.rtime, self.ua.origin)
 
-    def _delayLocalSdpUpdate(self, event, body, handle_errors = False, callback = None):
-        if body is None or self.ua.on_local_sdp_change is None:
-            return False
-        if not self.ua.should_update_local_sdp(body):
-            return False
-        if callback is None:
-            callback = partial(self.ua.delayed_local_sdp_update, event)
-        try:
-            body = self.ua.on_local_sdp_change(body, callback)
-        except SdpHandlingErrors as e:
-            if not handle_errors:
-                raise
-            event = CCEventFail((e.code, e.msg), rtime = event.rtime)
-            event.reason_rfc3326 = e.getReason()
-            self.ua.equeue.append(event)
-            return True
-        except Exception as e:
-            if not handle_errors:
-                raise
-            event = CCEventFail((400, 'Malformed SDP Body'), rtime = event.rtime)
-            event.setWarning(str(e))
-            self.ua.equeue.append(event)
-            return True
-        return body is None
-
-    def _delayRemoteSdpUpdate(self, event, body, msg, handle_errors = False, callback = None):
-        if body is None:
-            self.ua.rSDP = None
-            return False
-        if self.ua.on_remote_sdp_change is not None:
-            if callback is None:
-                callback = partial(self.ua.delayed_remote_sdp_update, event)
-            try:
-                body = self.ua.filter_remote_sdp(body, callback)
-            except SdpHandlingErrors as e:
-                if not handle_errors:
-                    raise
-                event = CCEventFail((e.code, e.msg), rtime = event.rtime)
-                event.reason_rfc3326 = e.getReason()
-                self.ua.equeue.append(event)
-                return True
-            except Exception as e:
-                if not handle_errors:
-                    raise
-                event = CCEventFail((400, 'Malformed SDP Body'), rtime = event.rtime)
-                event.setWarning(str(e))
-                self.ua.equeue.append(event)
-                return True
-            if body is None:
-                return True
-        self.ua.rSDP = body.getCopy()
-        return False
-
-    def _recvRequestInvitePending(self, req):
+    def _recvRequestInvitePending(self, req, sip_t):
         req.sendResponse(491, 'Request Pending')
         return None
 
@@ -152,6 +135,33 @@ class UaStateGeneric(object):
 
     def _recvRequestOptions(self, req):
         req.sendResponse(200, 'OK')
+        return None
+
+    def _updateMediaDone(self, req, resp, lbody, event, body, ex = None):
+        if self.ua is None or self.ua.state != self:
+            req.sendResponse(487, 'Request Terminated')
+            return
+        er = None
+        if ex is not None:
+            if isinstance(ex, SdpHandlingErrors):
+                resp, er = (ex.code, ex.msg), ex.getReason()
+            else:
+                resp = (502, 'Bad Gateway')
+        req.sendResponse(*resp, body = lbody if ex is None else None, ext_reason = er)
+        if ex is None:
+            self.ua.delayed_remote_sdp_update(event, body)
+
+    def _recvRequestUpdate(self, req):
+        body = req.getBody()
+        resp = (200, 'OK')
+        lbody = None if body is None else self.ua.lSDP
+        if body is not None:
+            event = CCEventUpdate(body, rtime = req.rtime, origin = self.ua.origin)
+            cb = partial(self._updateMediaDone, req, resp, lbody, event)
+            if self.procRemoteSdpUpdate(event, body, req, callback = cb):
+                return None
+            self.ua.equeue.append(event)
+        req.sendResponse(*resp, body = lbody)
         return None
 
     def _recvEventDisconnectFailRedirect(self, event, eh, redirect = None):
@@ -191,6 +201,20 @@ class UaStateGeneric(object):
         req = self.ua.genRequest('INFO', body, extra_headers = eh)
         self.ua.newTransaction(req)
         return None
+
+    def _localMediaFailure(self, event, body, ex, newstate = None):
+        if self.ua is None or self.ua.state != self:
+            return
+        if isinstance(ex, SdpHandlingErrors):
+            _event = CCEventFail((ex.code, ex.msg), rtime = event.rtime)
+            _event.reason_rfc3326 = ex.getReason()
+        else:
+            _event = CCEventFail((502, 'Bad Gateway'), rtime = event.rtime)
+            _event.setWarning(str(ex))
+        self.ua.equeue.append(_event)
+        if newstate is not None:
+            self.ua.changeState(newstate)
+        self.ua.emitPendingEvents()
 
     def rComplete(self, resp):
         req = self.ua.genRequest('BYE')

@@ -31,6 +31,12 @@ from sippy.Time.Timeout import TimeoutAbsMono
 
 class UasStateTrying(UasStateProgressing):
     sname = 'Trying(UAS)'
+    sip_t = None
+
+    def __init__(self, ua, sip_t):
+        sip_t.cancel_cb = self.cancel
+        self.sip_t = sip_t
+        super().__init__(ua)
 
     def _recvEventRing(self, event, eh):
         scode = event.getData()

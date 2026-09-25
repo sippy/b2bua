@@ -29,17 +29,38 @@ from functools import partial
 from sippy.Time.Timeout import TimeoutAbsMono
 from sippy.SipAddress import SipAddress
 from sippy.SipRoute import SipRoute
-from sippy.UaStateGeneric import UaStateGeneric
-from sippy.CCEvents import CCEventTry
+from sippy.UasStateProgressing import UasStateProgressing
+from sippy.CCEvents import CCEventTry, CCEventDisconnect, CCEventFail
 from sippy.SipContact import SipContact
 from sippy.SipCSeq import SipCSeq
 from sippy.SipFrom import SipFrom
 from sippy.SipTo import SipTo
+from sippy.SipHeader import SipHeader
+from sippy.SipTransactionManager import TRYING, RINGING
+from sippy.Exceptions.SdpParseError import SdpHandlingErrors
 
-class UasStateIdle(UaStateGeneric):
+class UasStateIdle(UasStateProgressing):
     sname = 'Idle(UAS)'
 
-    def recvRequest(self, req):
+    def _inviteMediaDone(self, req, event, sip_t, body, ex = None):
+        if self.ua is None or self.ua.state != self or sip_t.state not in (TRYING, RINGING):
+            return
+        if ex is not None:
+            if isinstance(ex, SdpHandlingErrors):
+                resp, er = (ex.code, ex.msg), ex.getReason()
+            else:
+                resp, er = (502, 'Bad Gateway'), None
+            event = CCEventFail(resp, rtime = req.rtime, origin = self.ua.origin)
+            eh = None if er is None else (SipHeader(body = er),)
+            newstate = self._recvEventFail(event, eh)
+            self.ua.changeState(newstate)
+            self.ua.emitEvent(event)
+            return
+        # Move to Trying before delivering the Try event to the application.
+        self.ua.changeState((self.ua.UasStateTrying,), sip_t)
+        self.ua.delayed_remote_sdp_update(event, body)
+
+    def recvRequest(self, req, sip_t):
         if req.getMethod() != 'INVITE':
             #print('wrong request %s in the Trying state' % req.getMethod())
             return None
@@ -99,9 +120,14 @@ class UasStateIdle(UaStateGeneric):
             self.ua.no_progress_timer = TimeoutAbsMono(self.ua.no_progress_expires, self.ua.no_progress_mtime)
         elif self.ua.expire_time != None:
             self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
-        if self._delayRemoteSdpUpdate(event, body, req):
-            self.ua.setup_ts = req.rtime
-            return (self.ua.UasStateTrying,)
-        self.ua.equeue.append(event)
         self.ua.setup_ts = req.rtime
+        cb = partial(self._inviteMediaDone, req, event, sip_t)
+        if self.procRemoteSdpUpdate(event, body, req, callback = cb):
+            sip_t.cancel_cb = self.cancel
+            return None
+        self.ua.equeue.append(event)
         return (self.ua.UasStateTrying,)
+
+    recv_event_handlers = {
+      CCEventDisconnect: UasStateProgressing._recvEventDisconnect,
+    }

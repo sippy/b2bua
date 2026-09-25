@@ -31,6 +31,7 @@ from sippy.UaStateGeneric import UaStateGeneric
 from sippy.SipMaxForwards import SipMaxForwards
 from sippy.CCEvents import CCEventDisconnect, CCEventFail, CCEventRedirect, CCEventUpdate, CCEventInfo, CCEventConnect
 from sippy.SdpBody import SdpBody
+from sippy.SipTransactionManager import TRYING, RINGING
 from sippy.Exceptions.SdpParseError import SdpHandlingErrors
 
 class UaStateConnected(UaStateGeneric):
@@ -58,7 +59,28 @@ class UaStateConnected(UaStateGeneric):
         self.ua.recvEvent(CCEventDisconnect(rtime = req.rtime, origin = self.ua.origin))
         return None
 
-    def _recvRequestInvite(self, req):
+    def _inviteMediaDone(self, req, event, sip_t, body, ex = None):
+        if sip_t.state not in (TRYING, RINGING):
+            return
+        if self.ua is None or self.ua.state != self:
+            req.sendResponse(487, 'Request Terminated')
+            return
+        if ex is not None:
+            if isinstance(ex, SdpHandlingErrors):
+                resp, er = (ex.code, ex.msg), ex.getReason()
+            else:
+                resp, er = (502, 'Bad Gateway'), None
+            req.sendResponse(*resp, ext_reason = er)
+            self.ua.uasResp = None
+            return
+        # The state was still Connected while the media update was
+        # pending; move to Updating now so that the events from the
+        # application (and the 200 they trigger for the re-INVITE)
+        # are processed by the right state.
+        self.ua.changeState((self.ua.UasStateUpdating,), sip_t)
+        self.ua.delayed_remote_sdp_update(event, body)
+
+    def _recvRequestInvite(self, req, sip_t):
         self.ua.uasResp = req.genResponse(100, 'Trying', server = self.ua.local_ua)
         self.ua.global_config['_sip_tm'].sendResponse(self.ua.uasResp)
         body = req.getBody()
@@ -80,6 +102,7 @@ class UaStateConnected(UaStateGeneric):
             self.ua.sendUasResponse(200, 'OK', self.ua.lSDP, (self.ua.lContact,))
             return None
         event = CCEventUpdate(body, rtime = req.rtime, origin = self.ua.origin)
+        self.ua.onReinvite(req, event)
         try:
             event.reason_rfc3326 = req.getHFBody('reason')
         except:
@@ -88,8 +111,9 @@ class UaStateConnected(UaStateGeneric):
             event.max_forwards = req.getHFBody('max-forwards').getNum()
         except:
             pass
-        if self._delayRemoteSdpUpdate(event, body, req):
-            return (self.ua.UasStateUpdating,)
+        cb = partial(self._inviteMediaDone, req, event, sip_t)
+        if self.procRemoteSdpUpdate(event, body, req, callback = cb):
+            return None
         self.ua.equeue.append(event)
         return (self.ua.UasStateUpdating,)
 
@@ -106,9 +130,7 @@ class UaStateConnected(UaStateGeneric):
         body = req.getBody()
         scode = ('ACK', 'ACK', body)
         event = CCEventConnect(scode, rtime = req.rtime, origin = self.ua.origin)
-        if self.ua.expire_timer != None:
-            self.ua.expire_timer.cancel()
-            self.ua.expire_timer = None
+        self.ua.cancelExpireTimer()
         self.ua.cancelCreditTimer() # prevent timer leak on body-less re-INVITE
         self.ua.startCreditTimer(req.rtime)
         self.ua.connect_ts = req.rtime
@@ -136,7 +158,8 @@ class UaStateConnected(UaStateGeneric):
                 self.ua.equeue.append(CCEventConnect((200, 'OK', None), rtime = event.rtime, \
                   origin = event.origin))
             return None
-        if self._delayLocalSdpUpdate(event, body, handle_errors = True):
+        event.on_media_failure = partial(self._localMediaFailure, event)
+        if self.procLocalSdpUpdate(event, body):
             return None
         if event.max_forwards is not None:
             if event.max_forwards <= 0:
@@ -156,7 +179,7 @@ class UaStateConnected(UaStateGeneric):
             return None
         self.ua.cancelExpireTimer()
         code, reason, body = event.getData()
-        if self._delayLocalSdpUpdate(event, body):
+        if self.procLocalSdpUpdate(event, body):
             return None
         self.ua.cancelCreditTimer() # prevent timer leak on body-less re-INVITE
         self.ua.startCreditTimer(event.rtime)

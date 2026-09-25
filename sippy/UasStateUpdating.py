@@ -31,7 +31,12 @@ class UasStateUpdating(UasStateGeneric):
     sname = 'Updating(UAS)'
     connected = True
 
-    def _recvRequestInvite(self, req):
+    def __init__(self, ua, sip_t):
+        self.sip_t = sip_t
+        sip_t.cancel_cb = self.cancel
+        super().__init__(ua)
+
+    def _recvRequestInvite(self, req, sip_t):
         req.sendResponse(491, 'Request Pending')
         return None
 
@@ -89,15 +94,12 @@ class UasStateUpdating(UasStateGeneric):
     }
 
     def cancel(self, rtime, inreq):
+        nsev = self._cancel(rtime, inreq)
+        if nsev is None:
+            return
+        newstate, event = nsev
         req = self.ua.genRequest('BYE')
         self.ua.newTransaction(req)
         self.ua.cancelCreditTimer()
-        self.ua.setDisconnectTs(rtime)
-        self.ua.changeState((self.ua.UaStateDisconnected, self.ua.disc_cbs, rtime, self.ua.origin))
-        event = CCEventDisconnect(rtime = rtime, origin = self.ua.origin)
-        if inreq is not None:
-            try:
-                event.reason_rfc3326 = inreq.getHFBody('reason')
-            except:
-                pass
+        self.ua.changeState(newstate)
         self.ua.emitEvent(event)

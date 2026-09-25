@@ -24,18 +24,63 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from functools import partial
+
 from sippy.SipHeader import SipHeader
 from sippy.SipRAck import SipRAck
 from sippy.SipAddress import SipAddress
 from sippy.SipRoute import SipRoute
 from sippy.UaStateGeneric import UaStateGeneric
+from sippy.UaStateDisconnected import UaStateDisconnected
+from sippy.UaStateFailed import UaStateFailed
+from sippy.UaStateDead import UaStateDead
+from sippy.UacStateCancelling import UacStateCancelling
 from sippy.CCEvents import CCEventRing, CCEventConnect, CCEventFail, CCEventRedirect, \
-  CCEventDisconnect, CCEventPreConnect
+  CCEventDisconnect, CCEventPreConnect, CCEventUpdate
 from sippy.Exceptions.SdpParseError import SdpHandlingErrors
 
 class UacStateProgressing(UaStateGeneric):
     sname = 'Progressing(UAC)'
     triedauth = False
+    _tr_done = False
+
+    def _responseMediaDone(self, resp, event, body, ex = None):
+        if self.ua is None:
+            return
+        if isinstance(self.ua.state, (UaStateDisconnected, UaStateFailed, \
+          UaStateDead, UacStateCancelling)):
+            # The dialog is already gone; the delayed media update is
+            # no longer relevant.
+            return
+        if ex is None:
+            # The state was already changed when the response was
+            # processed; just complete the delayed media update.
+            self.ua.delayed_remote_sdp_update(event, body)
+            return
+        if isinstance(ex, SdpHandlingErrors):
+            scode, r = (ex.code, ex.msg), ex.getReason()
+        else:
+            scode, r = (502, 'Bad Gateway'), None
+        event = CCEventFail(scode, rtime = resp.rtime, origin = self.ua.origin)
+        event.reason_rfc3326 = r
+        code = resp.getSCode()[0]
+        if code < 200:
+            self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
+        else:
+            if (t := self.ua.pending_tr) is not None:
+                assert t.uack, f'{t.uack=} {t.state=}'
+                try:
+                    self.ua.global_config['_sip_tm'].sendACK(t)
+                except Exception as ex:
+                    ex.add_note(f'{t.state=}')
+                    raise
+                self.ua.pending_tr = None
+            if code < 300:
+                self.genBYE()
+        self.ua.setDisconnectTs(resp.rtime)
+        newstate = (self.ua.UaStateFailed, self.ua.fail_cbs, resp.rtime, self.ua.origin, scode[0])
+        self.ua.changeState(newstate)
+        self.ua.emitEvent(event)
 
     def _recvProvisionalResponse(self, resp, tr, body, code, scode):
         tag = resp.getHFBody('to').getTag()
@@ -51,12 +96,19 @@ class UacStateProgressing(UaStateGeneric):
                 return False
             self.ua.newTransaction(req)
         event = CCEventRing(scode, rtime = resp.rtime, origin = self.ua.origin)
-        if self._delayRemoteSdpUpdate(event, body, resp):
+        cb = partial(self._responseMediaDone, resp, event)
+        if self.ua.p1xx_ts is None:
+            self.ua.p1xx_ts = resp.rtime
+        if self.procRemoteSdpUpdate(event, body, resp, callback = cb):
+            if self.ua.state != self:
+                # The media-failure callback has already changed the
+                # state; don't override it.
+                return False
             return True
         self.ua.equeue.append(event)
         return True
 
-    def _recvResponse(self, resp, tr):
+    def recvResponse(self, resp, tr):
         body = resp.getBody()
         code, reason = resp.getSCode()
         scode = (code, reason, body)
@@ -69,9 +121,8 @@ class UacStateProgressing(UaStateGeneric):
         if code < 200:
             self._recvProvisionalResponse(resp, tr, body, code, scode)
             return None
-        if self.ua.expire_timer != None:
-            self.ua.expire_timer.cancel()
-            self.ua.expire_timer = None
+        self._tr_done = True
+        self.ua.cancelExpireTimer()
         if code >= 200 and code < 300:
             tag = resp.getHFBody('to').getTag()
             if tag == None:
@@ -94,7 +145,12 @@ class UacStateProgressing(UaStateGeneric):
                 tr.uack = True
                 self.ua.pending_tr = tr
                 rval = (self.ua.UaStateConnected,)
-            if self._delayRemoteSdpUpdate(event, body, resp):
+            cb = partial(self._responseMediaDone, resp, event)
+            if self.procRemoteSdpUpdate(event, body, resp, callback = cb):
+                if self.ua.state != self:
+                    # The media-failure callback has already changed the
+                    # state; don't override it.
+                    return None
                 return rval
             self.ua.equeue.append(event)
             return rval
@@ -120,36 +176,38 @@ class UacStateProgressing(UaStateGeneric):
         self.ua.setDisconnectTs(resp.rtime)
         return (self.ua.UaStateFailed, self.ua.fail_cbs, resp.rtime, self.ua.origin, code)
 
+    def genBYE(self):
+        req = self.ua.genRequest('BYE')
+        self.ua.newTransaction(req)
+
     def _recvEventDisconnectFailRedirect(self, event, eh):
-        self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr, extra_headers = event.getExtraHeaders())
+        if not self._tr_done:
+            self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr, extra_headers = event.getExtraHeaders())
         self.ua.cancelExpireTimer()
         self.ua.cancelNoProgressTimer()
         self.ua.cancelNoReplyTimer()
         self.ua.setDisconnectTs(event.rtime)
         return (self.ua.UacStateCancelling, self.ua.disc_cbs, event.rtime, event.origin, self.ua.last_scode)
 
+    def _recvEventUpdate(self, event, eh):
+        body = event.getData()
+        if body is not None and self.ua.lSDP is not None and \
+          self.ua.lSDP.localStr('127.0.0.1') == body.localStr('127.0.0.1'):
+            return None
+        event.on_media_failure = partial(self._localMediaFailure, event)
+        if self.procLocalSdpUpdate(event, body):
+            return None
+        req = self.ua.genRequest('UPDATE', body, extra_headers = eh)
+        self.ua.lSDP = body
+        self.ua.newTransaction(req)
+        return None
+
     recv_event_handlers = {
       CCEventFail: _recvEventDisconnectFailRedirect,
       CCEventRedirect: _recvEventDisconnectFailRedirect,
       CCEventDisconnect: _recvEventDisconnectFailRedirect,
+      CCEventUpdate: _recvEventUpdate,
     }
-
-    def recvResponse(self, resp, tr):
-        try:
-            return self._recvResponse(resp, tr)
-        except SdpHandlingErrors as ex:
-            scode = (ex.code, ex.msg)
-            event = CCEventFail(scode, rtime = resp.rtime, origin = self.ua.origin)
-            event.reason_rfc3326 = ex.getReason()
-            code = resp.getSCode()[0]
-            if code < 200:
-                self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr,
-                  extra_headers = event.getExtraHeaders())
-            elif code >= 200 and code < 300:
-                self.genBYE()
-            self.ua.equeue.append(event)
-            self.ua.setDisconnectTs(resp.rtime)
-            return (self.ua.UaStateFailed, self.ua.fail_cbs, resp.rtime, self.ua.origin, ex.code)
 
     def updateRoutes(self, resp):
         if resp.countHFs('contact') > 0:
@@ -171,7 +229,3 @@ class UacStateProgressing(UaStateGeneric):
                 self.ua.rAddr = self.ua.routes[0].getTAddr()
         else:
             self.ua.rAddr = self.ua.rTarget.getTAddr()
-
-    def genBYE(self):
-        req = self.ua.genRequest('BYE')
-        self.ua.newTransaction(req)

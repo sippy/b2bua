@@ -24,6 +24,7 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from sippy.UaStateGeneric import UaStateGeneric
 from sippy.UasStateProgressing import UasStateProgressing
 from sippy.CCEvents import CCEventRing, CCEventConnect, CCEventFail, CCEventRedirect, \
   CCEventDisconnect, CCEventPreConnect
@@ -31,6 +32,11 @@ from sippy.CCEvents import CCEventRing, CCEventConnect, CCEventFail, CCEventRedi
 class UasStateRinging(UasStateProgressing):
     sname = 'Ringing(UAS)'
     rseq = None
+
+    def __init__(self, ua):
+        self.sip_t = ua.state.sip_t
+        self.sip_t.cancel_cb = self.cancel
+        super().__init__(ua)
 
     def _recvEventRing(self, event, eh):
         code = super()._recvEventRing(event, eh)
@@ -61,4 +67,5 @@ class UasStateRinging(UasStateProgressing):
 
     recv_request_handlers = {
       'BYE': _recvRequestBye,
+      'UPDATE': UaStateGeneric._recvRequestUpdate,
     }

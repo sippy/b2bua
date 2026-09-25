@@ -36,6 +36,7 @@ class CCEventGeneric(object):
     reason_rfc3326 = None
     extra_headers = None
     seq = 1
+    on_media_failure = None
 
     def __init__(self, data = None, rtime = None, origin = None):
         self.data = data

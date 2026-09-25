@@ -43,6 +43,7 @@ from sippy.SipConf import SipConf
 class UA(object):
     global_config = None
     state = None
+    state_hst = ''
     event_cb = None
     uasReq = None
     uacResp = None
@@ -75,6 +76,7 @@ class UA(object):
     rSDP = None
     kaInterval = 0
     branch = None
+    early_methods = {'ACK', 'PRACK', 'CANCEL', 'INVITE'}
     reqs = None
     extra_headers = None
     useRefer = True
@@ -168,11 +170,17 @@ class UA(object):
         self.username = username
         self.password = password
 
+    def setDisconnectTs(self, rtime):
+        if self.setup_ts is None or rtime >= self.setup_ts:
+            self.disconnect_ts = rtime
+        else:
+            self.disconnect_ts = MonoTime()
+
     def recvRequest(self, req, sip_t):
         #print('Received request %s in state %s instance %s' % (req.getMethod(), self.state, self))
         #print(self.rCSeq, req.getHFBody('cseq').getCSeqNum())
-        def sendResponse(*rcode):
-            resp = req.genResponse(*rcode, server = self.local_ua)
+        def sendResponse(*rcode, **kwa):
+            resp = req.genResponse(*rcode, server = self.local_ua, **kwa)
             self.global_config['_sip_tm'].sendResponse(resp, lossemul = self.uas_lossemul)
         req.sendResponse = sendResponse
         sip_t.compact = self.compact_sip
@@ -187,14 +195,15 @@ class UA(object):
                 self.changeState((UasStateIdle,))
             else:
                 return None
-        newstate = self.state.recvRequest(req)
+        try:
+            newstate = self.state.recvRequest(req, sip_t)
+        except Exception as ex:
+            ex.add_note(f'BUG: {self.state=} {self.state_hst=}')
+            raise ex
         if newstate != None:
-            self.changeState(newstate)
+            self.changeState(newstate, sip_t if rmethod == 'INVITE' else None)
         self.emitPendingEvents()
-        if newstate != None and rmethod == 'INVITE':
-            return (None, self.state.cancel, self.disconnect)
-        else:
-            return None
+        return None
 
     def processChallenge(self, resp, cseq, ch_hfname, auth_hfname, extra_headers):
         if self.username == None or self.password == None or \
@@ -214,21 +223,22 @@ class UA(object):
         del self.reqs[cseq]
         return True
 
+    _challenge_hfs = {401: ('www-authenticate', 'authorization'),
+                      407: ('proxy-authenticate', 'proxy-authorization')}
+
     def recvResponse(self, resp, tr):
         if self.state is None or self.state.dead:
             return
         self.update_ua(resp)
         code, reason = resp.getSCode()
         cseq, method = resp.getHFBody('cseq').getCSeq()
-        if method == 'INVITE' and not self.pass_auth and cseq in self.reqs:
-            if code == 401 and self.processChallenge(resp, cseq, \
-              'www-authenticate', 'authorization', tr.req_extra_headers):
+        if method == 'INVITE' and cseq in self.reqs:
+            cproc = self._challenge_hfs.get(code)
+            if not self.pass_auth and cproc is not None and self.processChallenge(
+              resp, cseq, *cproc, tr.req_extra_headers):
                 return None
-            if code == 407 and self.processChallenge(resp, cseq, \
-              'proxy-authenticate', 'proxy-authorization', tr.req_extra_headers):
-                return None
-        if code >= 200 and cseq in self.reqs:
-            del self.reqs[cseq]
+            if code >= 200:
+                del self.reqs[cseq]
         newstate = self.state.recvResponse(resp, tr)
         if newstate != None:
             self.changeState(newstate)
@@ -241,7 +251,11 @@ class UA(object):
                 self.changeState((UacStateIdle,))
             else:
                 return
-        newstate = self.state.recvEvent(event)
+        try:
+            newstate = self.state.recvEvent(event)
+        except Exception as ex:
+            ex.add_note(f'BUG: {self.state=} {self.state_hst=}')
+            raise ex
         if newstate != None:
             self.changeState(newstate)
         self.emitPendingEvents()
@@ -268,13 +282,23 @@ class UA(object):
         self.credit_timer = None
         self.disconnect(rtime)
 
-    def changeState(self, newstate):
+    def changeState(self, newstate, sip_t = None):
         if self.state != None:
             self.state.onStateChange(newstate[0])
-        self.state = newstate[0](self)
+        if sip_t is None:
+            self.state = newstate[0](self)
+        else:
+            if sip_t.noack_cb is None:
+                sip_t.noack_cb = self.disconnect
+            self.state = newstate[0](self, sip_t = sip_t)
+        self.state_hst += f'->{self.state}'
         if len(newstate) > 1:
             for callback in newstate[1]:
-                callback(self, *newstate[2:])
+                try:
+                    callback(self, *newstate[2:])
+                except AttributeError as ex:
+                    ex.add_note(f'BUG: {self.state=} {self.state_hst=}')
+                    raise ex
 
     def emitEvent(self, event):
         if self.event_cb != None:
@@ -330,6 +354,8 @@ class UA(object):
 
     def sendUasResponse(self, scode, reason, body = None, contacts = None, \
       extra_headers = None, ack_wait = False):
+        if self.uasResp is None:
+            raise Exception(f'BUG: {self.state=} {self.state_hst=}')
         uasResp = self.uasResp.getCopy()
         uasResp.setSCode(scode, reason)
         uasResp.setBody(body)
@@ -357,8 +383,8 @@ class UA(object):
     def isYours(self, req = None, call_id = None, from_tag = None, to_tag = None):
         #print(self.branch, req.getHFBody('via').getBranch())
         if req != None:
-            if req.getMethod() != 'BYE' and self.branch != None and \
-              self.branch != req.getHFBody('via').getBranch():
+            if req.getMethod() in self.early_methods and self.branch is not None \
+              and self.branch != req.getHFBody('via').getBranch():
                 return None
             call_id = str(req.getHFBody('call-id'))
             from_tag = req.getHFBody('from').getTag()
@@ -424,25 +450,26 @@ class UA(object):
         body.parse()
         return isinstance(body.content, SdpBody)
 
-    def delayed_remote_sdp_update(self, event, remote_sdp_body, ex=None):
+    def delayed_remote_sdp_update(self, event, remote_sdp_body, ex = None):
         if ex is not None:
-            if not isinstance(ex, SdpHandlingErrors): raise ex
-            event = CCEventFail((ex.code, ex.msg))
-            event.reason_rfc3326 = ex.getReason()
-        else:
-            self.rSDP = remote_sdp_body.getCopy()
+            handler = event.on_media_failure
+            if handler is None:
+                raise ex
+            handler(remote_sdp_body, ex)
+            event.on_media_failure = None
+            return
+        self.rSDP = remote_sdp_body.getCopy()
         self.equeue.append(event)
         self.emitPendingEvents()
-        if ex is not None:
-            self.recvEvent(event)
 
-    def delayed_local_sdp_update(self, event, local_sdp_body, ex=None):
+    def delayed_local_sdp_update(self, event, local_sdp_body, ex = None):
         if ex is not None:
-            if not isinstance(ex, SdpHandlingErrors): raise ex
-            event = CCEventFail((ex.code, ex.msg))
-            event.reason_rfc3326 = ex.getReason()
-            self.equeue.append(event)
-            self.emitPendingEvents()
+            handler = event.on_media_failure
+            if handler is None:
+                raise ex
+            handler(local_sdp_body, ex)
+            event.on_media_failure = None
+            return
         self.recvEvent(event)
 
     def getAcct(self):
@@ -467,12 +494,6 @@ class UA(object):
         if self.credit_timer != None:
             self.credit_timer.cancel()
             self.credit_timer = None
-
-    def setDisconnectTs(self, rtime):
-        if self.setup_ts is None or rtime >= self.setup_ts:
-            self.disconnect_ts = rtime
-        else:
-            self.disconnect_ts = MonoTime()
 
     def cancelExpireTimer(self):
         if self.expire_timer != None:
@@ -510,6 +531,9 @@ class UA(object):
             self.startCreditTimer(rtime)
 
     def cleanup(self):
+        pass
+
+    def onReinvite(self, req, event_update):
         pass
 
     def newTransaction(self, req, req_extra_headers = None, **kwa):

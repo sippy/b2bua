@@ -29,20 +29,22 @@ from functools import partial
 from sippy.SipHeader import SipHeader
 from sippy.SipReason import SipReason
 from sippy.UaStateGeneric import UaStateGeneric
-from sippy.CCEvents import CCEventDisconnect, CCEventRing, CCEventConnect, CCEventFail, CCEventRedirect
+from sippy.CCEvents import CCEventDisconnect, CCEventRing, CCEventConnect, CCEventFail, CCEventRedirect, CCEventPreConnect
 from sippy.Exceptions.SdpParseError import SdpHandlingErrors
 
 class UacStateUpdating(UaStateGeneric):
     sname = 'Updating(UAC)'
     triedauth = False
     connected = True
+    _tr_done = False
 
-    def _recvRequestInvite(self, req):
+    def _recvRequestInvite(self, req, sip_t):
         req.sendResponse(491, 'Request Pending')
         return None
 
     def _recvRequestBye(self, req):
-        self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
+        if not self._tr_done:
+            self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
         req.sendResponse(200, 'OK')
         #print('BYE received in the Updating state, going to the Disconnected state')
         self.ua.cancelCreditTimer()
@@ -53,6 +55,33 @@ class UacStateUpdating(UaStateGeneric):
       'BYE': _recvRequestBye,
     }
 
+    def _responseMediaDone(self, resp, event, body, ex = None):
+        if self.ua is None or self.ua.state != self:
+            return
+        if ex is None:
+            # The state was still Updating while the media update was
+            # pending; move to Connected now so that the event (and the
+            # application's response to it) is processed by the right
+            # state.
+            self.ua.changeState((self.ua.UaStateConnected,))
+            self.ua.delayed_remote_sdp_update(event, body)
+            return
+        if isinstance(ex, SdpHandlingErrors):
+            event = CCEventFail((502, 'Bad Gateway'), rtime = resp.rtime)
+            event.reason_rfc3326 = SipReason(protocol = 'SIP', cause = 502,
+              reason = 'Malformed SDP Body received from downstream')
+            disconnect_reason = SipReason(protocol = 'SIP', cause = 500,
+              reason = 'Fatal Dialog Refresh Error')
+            newstate = self.updateFailed(event, bye_reason = ex.getReason(),
+              disconnect_reason = disconnect_reason)
+        else:
+            event = CCEventFail((502, 'Bad Gateway'), rtime = resp.rtime)
+            event.setWarning('Malformed SDP Body received from ' \
+              'downstream: "%s"' % str(ex))
+            newstate = self.updateFailed(event)
+        self.ua.changeState(newstate)
+        self.ua.emitPendingEvents()
+
     def recvResponse(self, resp, tr):
         body = resp.getBody()
         code, reason = resp.getSCode()
@@ -61,27 +90,17 @@ class UacStateUpdating(UaStateGeneric):
             if code != 100:
                 self.ua.equeue.append(CCEventRing(scode, rtime = resp.rtime, origin = self.ua.origin))
             return None
-        if code >= 200 and code < 300:
-            event = CCEventConnect(scode, rtime = resp.rtime, origin = self.ua.origin)
-            if body is not None:
-                try:
-                    if self._delayRemoteSdpUpdate(event, body, resp):
-                        return (self.ua.UaStateConnected,)
-                except SdpHandlingErrors as e:
-                    event = CCEventFail((502, 'Bad Gateway'), rtime = resp.rtime)
-                    event.reason_rfc3326 = SipReason(protocol = 'SIP', cause = 502,
-                      reason = 'Malformed SDP Body received from downstream')
-                    disconnect_reason = SipReason(protocol = 'SIP', cause = 500,
-                      reason = 'Fatal Dialog Refresh Error')
-                    return self.updateFailed(event, bye_reason = e.getReason(),
-                      disconnect_reason = disconnect_reason)
-                except Exception as e:
-                    event = CCEventFail((502, 'Bad Gateway'), rtime = resp.rtime)
-                    event.setWarning('Malformed SDP Body received from ' \
-                      'downstream: "%s"' % str(e))
-                    return self.updateFailed(event)
+        self._tr_done = True
+        if code < 300:
+            if not self.ua.late_media or body is None:
+                event = CCEventConnect(scode, rtime = resp.rtime, origin = self.ua.origin)
             else:
-                self.ua.rSDP = None
+                event = CCEventPreConnect(scode, rtime = resp.rtime, origin = self.ua.origin)
+                tr.uack = True
+                self.ua.pending_tr = tr
+            cb = partial(self._responseMediaDone, resp, event)
+            if self.procRemoteSdpUpdate(event, body, resp, callback = cb):
+                return None
             self.ua.equeue.append(event)
             return (self.ua.UaStateConnected,)
         try:
@@ -127,7 +146,8 @@ class UacStateUpdating(UaStateGeneric):
         return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin)
 
     def _recvEventDisconnectFailRedirect(self, event, eh):
-        self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
+        if not self._tr_done:
+            self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
         req = self.ua.genRequest('BYE', extra_headers = event.getExtraHeaders())
         self.ua.newTransaction(req)
         self.ua.cancelCreditTimer()
@@ -139,3 +159,8 @@ class UacStateUpdating(UaStateGeneric):
       CCEventFail: _recvEventDisconnectFailRedirect,
       CCEventRedirect: _recvEventDisconnectFailRedirect,
     }
+
+    def onStateChange(self, newstate):
+        if newstate != self.ua.UaStateConnected and self.ua.pending_tr is not None:
+            self.ua.global_config['_sip_tm'].sendACK(self.ua.pending_tr)
+            self.ua.pending_tr = None

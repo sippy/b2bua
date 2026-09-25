@@ -31,7 +31,7 @@ from sippy.CCEvents import CCEventRing, CCEventFail, CCEventRedirect, CCEventDis
 class UacStateTrying(UacStateProgressing):
     sname = 'Trying(UAC)'
 
-    def _recvResponse(self, resp, tr):
+    def recvResponse(self, resp, tr):
         body = resp.getBody()
         code, reason = resp.getSCode()
         self.ua.last_scode = code
@@ -53,7 +53,6 @@ class UacStateTrying(UacStateProgressing):
         if code < 200:
             scode = (code, reason, body)
             if self._recvProvisionalResponse(resp, tr, body, code, scode):
-                self.ua.p1xx_ts = resp.rtime
                 return (self.ua.UacStateRinging, self.ua.ring_cbs, resp.rtime, self.ua.origin, code)
             return None
-        return super()._recvResponse(resp, tr)
+        return super().recvResponse(resp, tr)
