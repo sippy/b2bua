@@ -136,6 +136,9 @@ class CallController(object):
         self.pass_headers = pass_headers
         self.req_source = req_source
         self.req_target = req_target
+        # Sip25519 challenge header(s) to advertise on the later
+        # 401 (mixed realms); None for classic calls.
+        self.sip25519_challenges = None
         if '_allowed_pts' in self.global_config:
             self.uaA.on_remote_sdp_change = self.filter_SDP
 
@@ -182,7 +185,25 @@ class CallController(object):
                 if self.cld.startswith('nat-'):
                     self.cld = self.cld[4:]
                     if body is not None:
-                        body.parse()
+                        # The nated edit is a TEXT-SDP edit.  An opaque
+                        # (non-UTF-8) body has no SDP text to edit and is
+                        # forwarded byte-identical (editing its latin-1
+                        # mapping would double-encode on the wire).
+                        try:
+                            body.parse()
+                        except SdpParseError:
+                            # A text SDP that does not parse strictly
+                            # (e.g. it lacks the mandatory s= line): fall
+                            # back to appending the marker to the exact
+                            # received octets (old-branch behaviour) so a
+                            # strict-parse rejection never drops the call.
+                            if isinstance(body.content, bytes):
+                                body.content = (body.content +
+                                                b'a=nated:yes\r\n')
+                        except (UnicodeDecodeError, ValueError):
+                            # Opaque (non-UTF-8) body: forward
+                            # byte-identical (no nated edit applies).
+                            pass
                         if isinstance(body.content, SdpBody):
                             body.content += 'a=nated:yes'
                     event.data = (self.cId, self.cli, self.cld, body, auth, self.caller_name)
@@ -198,15 +219,24 @@ class CallController(object):
                 if not self.global_config['auth_enable']:
                     self.username = self.remote_ip
                     self.rDone(((), 0))
-                elif auth == None or auth.username == None or len(auth.username) == 0:
-                    self.username = self.remote_ip
-                    self.auth_proc = self.global_config['_radius_client'].do_auth(self.remote_ip, self.cli, self.cld, \
-                      self.cId, self.remote_ip, self.rDone, extra_attributes=self.extra_attributes)
                 else:
-                    self.username = auth.username
-                    self.auth_proc = self.global_config['_radius_client'].do_auth(auth.username, self.cli, self.cld, \
-                      self.cId, self.remote_ip, self.rDone, auth.realm, auth.nonce, auth.uri, auth.response, \
-                      extra_attributes=self.extra_attributes)
+                    # Sip25519 local verification runs
+                    # BEFORE the username/RADIUS dispatch (a
+                    # username-absent sip25519 request must not be
+                    # treated as a classic no-username request).  None
+                    # means the classic (RADIUS) path handles the
+                    # request as today.
+                    if auth is not None and self._sip25519_verify(auth, event) is not None:
+                        return
+                    if auth == None or auth.username == None or len(auth.username) == 0:
+                        self.username = self.remote_ip
+                        self.auth_proc = self.global_config['_radius_client'].do_auth(self.remote_ip, self.cli, self.cld, \
+                          self.cId, self.remote_ip, self.rDone, extra_attributes=self.extra_attributes)
+                    else:
+                        self.username = auth.username
+                        self.auth_proc = self.global_config['_radius_client'].do_auth(auth.username, self.cli, self.cld, \
+                          self.cId, self.remote_ip, self.rDone, auth.realm, auth.nonce, auth.uri, auth.response, \
+                          extra_attributes=self.extra_attributes)
                 return
             if self.state not in (CCStateARComplete, CCStateConnected, CCStateDisconnecting) or self.uaO == None:
                 return
@@ -223,6 +253,234 @@ class CallController(object):
                     return
             self.uaA.recvEvent(event)
 
+    def _sip25519_verify(self, auth, event):
+        """Local sip25519 verification for a request that
+        carries an Authorization header.
+
+        Returns None when the classic (RADIUS) path must handle the
+        request (no sip25519 realm configured for the REQUEST TARGET, or
+        a classic authorization in a mixed realm).  The realm policy is
+        bound to the request target (same key as the challenge path),
+        never to the attacker-controlled Authorization realm: for a local-realm target, an Authorization whose realm or
+        algorithm does not match is challenged/403 and never reaches
+        RADIUS.
+        """
+        realms = self.global_config.getdefault('_sip25519_realms', None)
+        if not realms or auth is None:
+            return None
+        req = getattr(event, 'request', None)
+        if req is None:
+            return None
+        target = req.getRURI()
+        target_realm = target.host if target is not None else None
+        # Realm policy is case-insensitive (config keys are
+        # folded at load time); compare the Authorization realm against
+        # the CONFIGURED realm string (what the challenge advertises),
+        # not the raw host.
+        target_folded = target_realm.lower() \
+            if isinstance(target_realm, str) else None
+        rcfg = realms.get(target_folded) if target_folded is not None else None
+        if rcfg is None:
+            return None
+        # (E4, draft 9.1): an R25519 prechallenge Authorization
+        # (algorithm + client-challenge only; no nonce/response/realm/
+        # uri) is a pre-auth solicitation, NOT authentication: no trust
+        # check, no RADIUS, no forwarding, no failure-budget charge.
+        # It is answered with the target realm's R25519 challenge
+        # carrying a server-response bound to the actual request-line
+        # method/URI (and the validated client-challenge).
+        # string-constant comparison only.  The Ristretto
+        # module imports new eddsa C APIs that the released 0.9.0 wheel
+        # does not expose, so it must never be imported for a request
+        # that does not select R25519 (no-config / X-only deployments).
+        from sippy.Security.Sip25519.config import R25519_ALGO
+        if auth.algorithm == R25519_ALGO \
+                and auth.nonce is None \
+                and auth.response is None \
+                and any(a.algorithm == R25519_ALGO
+                        for a in rcfg['authenticators']):
+            return self._sip25519_e4(rcfg, event, auth)
+        # A request whose Authorization claims R25519 with no
+        # nonce/response for a realm that runs no R25519 falls through
+        # to the normal Authorization handling below (a local realm
+        # challenges with its own algorithms; a mixed realm goes to
+        # RADIUS as for any unrecognized Authorization).
+        configured_realm = rcfg['authenticator'].realm
+        arealm = auth.realm
+        arealm_folded = arealm.lower() if isinstance(arealm, str) else ''
+        if arealm_folded != configured_realm:
+            # The Authorization is for a different realm than the
+            # request target.
+            if rcfg['mode'] == 'local':
+                # A local realm never contacts RADIUS:
+                # challenge with the target realm's challenge(s) so the
+                # client re-authenticates correctly.
+                return self._sip25519_challenge(rcfg)
+            return None   # mixed: classic path handles it
+        algorithm = auth.algorithm
+        if algorithm not in rcfg['algos']:
+            if rcfg['mode'] == 'local':
+                # A local realm never contacts RADIUS; an
+                # Algorithm it does not run is rejected.
+                self.uaA.recvEvent(CCEventFail((403, 'Auth Failed')))
+                self.state = CCStateDead
+                return 'reject'
+            return None   # mixed: classic algorithm -> RADIUS
+        # the algorithm was already checked against
+        # rcfg['algos']; select the authenticator that runs it (one
+        # authenticator per configured algorithm, each with its own
+        # registry/nonce/replay state).
+        authenticator = None
+        for a in rcfg['authenticators']:
+            if a.algorithm == algorithm:
+                authenticator = a
+                break
+        if authenticator is None:
+            # Unreachable after the algos check; fail closed.
+            self.uaA.recvEvent(CCEventFail((403, 'Auth Failed')))
+            self.state = CCStateDead
+            return 'reject'
+        if getattr(req, 'wire_bytes', None) is None:
+            # Exact wire octets unavailable (e.g. a non-UDP transport):
+            # the request cannot be verified.
+            self.uaA.recvEvent(CCEventFail((400, 'Bad Request')))
+            self.state = CCStateDead
+            return '400'
+        if not req.wire_framing_ok or req.wire_trailing != 0:
+            # Invalid byte framing on an authenticated request.
+            self.uaA.recvEvent(CCEventFail((400, 'Bad Request')))
+            self.state = CCStateDead
+            return '400'
+        # SIP retransmission identity: Via branch + Call-ID + CSeq.
+        transaction_id = '%s|%s|%s' % (req.getHFBody('via').getBranch(), \
+            str(req.getHFBody('call-id')), req.getHFBody('cseq').getCSeqNum())
+        result = authenticator.verify({
+            'authorization': auth,
+            'method': req.getMethod(),
+            'request_uri': str(req.getRURI()),
+            'body_octets': req.wire_body_octets,
+            'request_bytes': req.wire_bytes,
+            'transaction_id': transaction_id,
+        })
+        if result.kind == 'accept':
+            # Continue the call with the trust identity.
+            self.username = result.identity if result.identity is not None \
+                else self.remote_ip
+            self.rDone(((), 0))
+            return 'accept'
+        if result.kind == 'challenge':
+            ev = CCEventFail((401, 'Unauthorized'))
+            if result.challenge_header is not None:
+                ev.challenges = [SipHeader(body = result.challenge_header)]
+            self.uaA.recvEvent(ev)
+            self.state = CCStateDead
+            return 'challenge'
+        self.uaA.recvEvent(CCEventFail((403, 'Auth Failed')))
+        self.state = CCStateDead
+        return 'reject'
+
+    def _sip25519_e4(self, rcfg, event, auth):
+        """Handle an R25519 prechallenge (draft 9.1).
+
+        A solicitation is not authentication: it carries only algorithm and
+        one client-challenge (canonical unpadded base64url, 16..64 octets).
+        Any standard Digest parameter or other/duplicate extension is 400.
+        Require exact wire framing before minting a nonce or server proof;
+        missing wire facts, trailing octets and invalid Content-Length fail
+        without side effects.
+
+        This endpoint is the UAS, so a valid solicitation receives 401, not
+        407. Bind the proof to the actual method/URI, configured realm,
+        fresh nonce, raw qop list, server key and client-challenge. Never
+        echo client-challenge or invent a proof-required wire parameter.
+        No trust check, RADIUS, forwarding or failure-budget charge occurs.
+        Without Authorization, the ordinary unsigned challenge remains
+        available as permitted by local policy and draft 9.1.
+        """
+        from sippy.Security.Sip25519.config import R25519_ALGO
+        req = event.request
+        # Apply the authenticated path's framing gate before nonce/proof
+        # side effects. Missing wire facts and ambiguous bodies fail closed
+        # without importing Ristretto.
+        if getattr(req, 'wire_bytes', None) is None:
+            self.uaA.recvEvent(CCEventFail((400, 'Bad Request')))
+            self.state = CCStateDead
+            return 'e4-400'
+        if not req.wire_framing_ok or req.wire_trailing != 0:
+            self.uaA.recvEvent(CCEventFail((400, 'Bad Request')))
+            self.state = CCStateDead
+            return 'e4-400'
+        try:
+            from sippy.Security.Sip25519.digest_ext import (
+                DigestExtError, get_ext_params, decode_client_challenge)
+            from sippy.Security.Sip25519 import ristretto_schnorr
+        except Exception:
+            # Cannot happen for a successfully configured R realm (the
+            # config-time import already proved the primitives exist);
+            # fail closed without leaking a traceback to the wire.
+            self.uaA.recvEvent(CCEventFail((500, 'Internal Server Error')))
+            self.state = CCStateDead
+            return 'e4-500'
+        rauth = None
+        for a in rcfg['authenticators']:
+            if a.algorithm == R25519_ALGO:
+                rauth = a
+                break
+        # strict allowed-shape validation (400 on any
+        # deviation; runs before proof construction).
+        if any(value is not None for value in (
+                auth.username, auth.uri, auth.realm, auth.nonce, auth.response,
+                auth.qop, auth.cnonce, auth.nc)):
+            self.uaA.recvEvent(CCEventFail((400, 'Bad Request')))
+            self.state = CCStateDead
+            return 'e4-400'
+        ext_names = [name.lower() for name, _v in (auth.otherparams or [])]
+        if ext_names != ['client-challenge']:
+            # Exactly one client-challenge and nothing else: covers
+            # missing, duplicate, and any foreign extension parameter
+            # (server-pubkey / client-pubkey / server-response /
+            # unknown).  The SipAuthorization parser collapses duplicate
+            # STANDARD parameters (last wins) so those are covered by
+            # the field checks above; duplicate extension parameters
+            # are exposed here as repeated entries.
+            self.uaA.recvEvent(CCEventFail((400, 'Bad Request')))
+            self.state = CCStateDead
+            return 'e4-400'
+        try:
+            params = get_ext_params(auth)   # duplicates -> DigestExtError
+            cc = decode_client_challenge(params['client-challenge'])
+        except DigestExtError:
+            self.uaA.recvEvent(CCEventFail((400, 'Bad Request')))
+            self.state = CCStateDead
+            return 'e4-400'
+        try:
+            header, _token = rauth.build_challenge(
+                method = req.getMethod(), request_uri = str(req.getRURI()),
+                client_challenge = cc)
+        except Exception:
+            # Contract/crypto failure must not leak a traceback to the
+            # wire (secret-safe).
+            self.uaA.recvEvent(CCEventFail((500, 'Internal Server Error')))
+            self.state = CCStateDead
+            return 'e4-500'
+        ev = CCEventFail((401, 'Unauthorized'))
+        ev.challenges = [SipHeader(body = header)]
+        self.uaA.recvEvent(ev)
+        self.state = CCStateDead
+        return 'e4-challenge'
+
+    def _sip25519_challenge(self, rcfg):
+        """401 advertising the target realm's
+        sip25519 challenge(s).  Used when an Authorization arrives for a
+        different realm than the request target on a local realm: the
+        call is never handed to RADIUS."""
+        ev = CCEventFail((401, 'Unauthorized'))
+        ev.challenges = [SipHeader(body = a.build_challenge()[0])
+                         for a in rcfg['authenticators']]
+        self.uaA.recvEvent(ev)
+        self.state = CCStateDead
+        return 'challenge'
+
     def rDone(self, results):
         # Check that we got necessary result from Radius
         if len(results) != 2 or results[1] != 0:
@@ -230,6 +488,13 @@ class CallController(object):
                 if self.challenge != None:
                     event = CCEventFail((401, 'Unauthorized'))
                     event.extra_header = self.challenge
+                    # (mixed realms): advertise the sip25519
+                    # challenge(s) on the same 401 via the live event
+                    # mechanism (classic behavior is unchanged -- this
+                    # list is only ever set on calls to sip25519 mixed
+                    # realms).
+                    if self.sip25519_challenges:
+                        event.challenges = list(self.sip25519_challenges)
                 else:
                     event = CCEventFail((403, 'Auth Failed'))
                 self.uaA.recvEvent(event)
@@ -326,6 +591,32 @@ class CallController(object):
           no_progress_time = oroute.no_progress_expires, extra_headers = oroute.extra_headers, **UA_kwa)
         self.uaO.pass_auth = oroute.pass_auth
         self.uaO.local_ua = self.global_config['_uaname']
+        # Attach the sip25519 UAC credential for this
+        # outbound route when configured.  The peer (for the peer-pin
+        # trust lookup) is the route destination host.  When absent the
+        # UAC is inactive and classic behavior is unchanged.
+        sip25519_uac_cfg = self.global_config.getdefault('_sip25519_uac', None)
+        # The pin-lookup peer is the NEXT HOP (the entity that issues the
+        # challenge): the route destination host, falling back to the
+        # UA-level host for local-destination routes.
+        sip25519_peer = oroute.hostonly or host
+        if sip25519_uac_cfg is not None and sip25519_peer is not None \
+          and not oroute.pass_auth:
+            from sippy.Security.Sip25519.auth_flow import Sip25519UACAdapter
+            try:
+                self.uaO.setSip25519(Sip25519UACAdapter(
+                    sip25519_uac_cfg['registry'], sip25519_uac_cfg['pins'],
+                    sip25519_uac_cfg['client_secret'], str(sip25519_peer),
+                    username = sip25519_uac_cfg['username'],
+                    # The file-based local proof policy flows
+                    # through the INVITE originate path (no wire
+                    # signaling); ignored by the X25519 strategies.
+                    require_server_proof = sip25519_uac_cfg[
+                        'require_server_proof']))
+            except Exception:
+                # A misconfigured credential must not break classic
+                # originate: leave the UAC inactive for this route.
+                self.uaO.setSip25519(None)
         self.uaO.no_reply_time = oroute.no_reply_expires
         if self.source != oroute.params.get('outbound_proxy', None):
             self.uaO.outbound_proxy = oroute.params.get('outbound_proxy', None)
@@ -422,6 +713,148 @@ class CallController(object):
             self.routes.pop(0)
         self.uaO.disconnect()
 
+# ---------------------------------------------------------------------------
+# Config-driven key rotation/revocation.
+#
+# _build_sip25519_realms(global_config) builds the per-realm sip25519
+# runtime config (authenticators with FRESH nonce MAC keys + fresh
+# nonce/replay/cache state per (realm, algorithm)); it is used at start
+# up AND by the live reload.  sip25519_reload_config() validates a newly
+# parsed config and atomically swaps it in; when the new config is
+# invalid the previous configuration is kept (fail-closed, secret-free
+# error).  When a realm's long-term server key and algorithm set are
+# unchanged the existing authenticator is reused (nonce/replay state
+# stays valid; only the trust store is swapped in) so that a cached
+# ACCEPT is re-checked against the NEW trust on retransmission (the
+# revocation path).  When the server key changes the authenticator is
+# rebuilt, so outstanding nonces from the old key/MAC are rejected
+# cleanly (unknown nonce), never accepted.
+# ---------------------------------------------------------------------------
+
+def _build_sip25519_realms(global_config):
+    from sippy.Security.Sip25519.config import (
+        sip25519_uas_realms, Sip25519ConfigError, R25519_ALGO)
+    import secrets
+    from sippy.Security.Sip25519 import x25519_algs, x25519_hmac_algs
+    from sippy.Security.Sip25519.registry import STATUS_IMPLEMENTED
+    from sippy.Security.Sip25519.nonce_ext import NonceCodec, LiveNonceTable
+    from sippy.Security.Sip25519.auth_flow import (
+        Sip25519Authenticator, ReplayState, TransactionResultCache)
+    realms = {}
+    try:
+        for realm, rcfg in sip25519_uas_realms(global_config).items():
+            # ONE authenticator per configured algorithm
+            # (one challenge each).  Each authenticator gets
+            # its own registry (only its algorithm is implemented in
+            # it), its own FRESH random nonce MAC key (never the
+            # long-term X25519 server secret; a reload/restart
+            # invalidates outstanding nonces), and its own
+            # nonce/replay/cache state, so nonce/replay state is never
+            # shared across algorithm formulas.
+            authenticators = []
+            nonce_mac_keys = []
+            for algo in rcfg['algos']:
+                if algo == x25519_algs.ALGORITHM:
+                    registry = x25519_algs.make_registry()
+                elif algo == x25519_hmac_algs.ALGORITHM:
+                    registry = x25519_hmac_algs.make_hmac_registry()
+                elif algo == R25519_ALGO:
+                    # Other algorithms do not require the Schnorr API.
+                    try:
+                        from sippy.Security.Sip25519 import \
+                            ristretto_schnorr
+                    except ImportError:
+                        raise Sip25519ConfigError(
+                            'sip25519 realm %s: %s requires eddsa with '
+                            'Ristretto255 Schnorr support' % (realm, algo))
+                    # Frozen registry with only the R25519 strategy
+                    # (same contract as the X registries).
+                    registry = ristretto_schnorr.make_r25519_registry()
+                else:
+                    raise Sip25519ConfigError(
+                        'sip25519 realm %s: algorithm %s is not '
+                        'implemented' % (realm, algo))
+                strategy = registry.get(algo)
+                if strategy is None or \
+                  strategy.status != STATUS_IMPLEMENTED:
+                    raise Sip25519ConfigError(
+                        'sip25519 realm %s: algorithm %s is not '
+                        'implemented' % (realm, algo))
+                # Plan 7: the nonce MAC key is a FRESH random key
+                # per (realm, algorithm) authenticator -- separate
+                # from the X25519 server secret and from the other
+                # authenticators' keys.
+                nonce_mac_key = secrets.token_bytes(32)
+                nonce_mac_keys.append(nonce_mac_key)
+                codec = NonceCodec(mac_key = nonce_mac_key)
+                table = LiveNonceTable()
+                replay = ReplayState()
+                cache = TransactionResultCache()
+                authenticators.append(Sip25519Authenticator(
+                    realm, rcfg['server_secret'], registry,
+                    rcfg['trust'], codec, table, replay,
+                    result_cache = cache, algorithm = algo))
+            realms[realm] = dict(rcfg,
+                authenticator = authenticators[0],
+                server_pubkey = authenticators[0].server_pubkey,
+                authenticators = tuple(authenticators),
+                nonce_mac_key = nonce_mac_keys[0],
+                nonce_mac_keys = tuple(nonce_mac_keys))
+    except Sip25519ConfigError:
+        raise
+    except Exception as exception:
+        raise Sip25519ConfigError('sip25519 configuration: %s' % exception)
+    return realms
+
+def sip25519_reload_config(global_config, new_config):
+    """Atomically swap the running sip25519 configuration.
+
+    new_config is a FRESHLY parsed MyConfigParser holding the new
+    [sip25519] / [sip25519.<realm>] sections (a section removed from
+    the new file is genuinely removed -- no merge with the old file).
+    Validation is complete before any swap: when the new config is
+    invalid, the running configuration is kept untouched and
+    (False, secret-free error) is returned.  On success the new realms
+    are installed (atomic dict swap; the UAS gate reads the dict on
+    every request) and (True, summary) is returned.  For a realm whose
+    long-term server key and algorithm set are unchanged the existing
+    authenticator is reused (its nonce MAC key / nonce / replay / cache
+    state stay valid) and only its trust store is swapped in -- a
+    cached ACCEPT is then re-checked against the NEW trust on
+    retransmission (the revocation path).  A changed server key
+    gets a rebuilt authenticator: outstanding nonces minted under the
+    old key/MAC are unknown to the fresh nonce table and are rejected
+    cleanly (never accepted).
+
+    Neither return value nor log line ever contains key material.
+    """
+    from sippy.Security.Sip25519.config import (
+        Sip25519ConfigError, sip25519_uac_config)
+    try:
+        new_realms = _build_sip25519_realms(new_config)
+        new_uac = sip25519_uac_config(new_config)
+    except Sip25519ConfigError as e:
+        return (False, 'sip25519 reload failed, keeping previous '
+                       'configuration: %s' % e)
+    except Exception as e:
+        return (False, 'sip25519 reload failed, keeping previous '
+                       'configuration: %s' % e)
+    old_realms = global_config.getdefault('_sip25519_realms', None) or {}
+    for realm, nrcfg in new_realms.items():
+        orc = old_realms.get(realm)
+        if orc is not None \
+          and orc.get('server_secret') == nrcfg['server_secret'] \
+          and orc.get('algos') == nrcfg['algos']:
+            nrcfg['authenticator'] = orc['authenticator']
+            nrcfg['authenticators'] = orc['authenticators']
+            nrcfg['nonce_mac_key'] = orc['nonce_mac_key']
+            nrcfg['nonce_mac_keys'] = orc['nonce_mac_keys']
+            for a in orc['authenticators']:
+                a.trust = nrcfg['trust']
+    global_config['_sip25519_realms'] = new_realms
+    global_config['_sip25519_uac'] = new_uac
+    return (True, 'sip25519 reload ok: %d realm(s)' % len(new_realms))
+
 class CallMap(object):
     ccmap = None
     el = None
@@ -437,6 +870,30 @@ class CallMap(object):
         self.global_config = global_config
         self.ccmap = []
         self.el = Timeout(self.GClector, 60, -1)
+        # Opt-in sip25519 local/mixed realms.  Empty by
+        # default -> the classic Digest/RADIUS behavior is unchanged.
+        # Stored on the config namespace so CallController can reach it.
+        # The builder is shared with the
+        # live reload (sip25519_reload_config).
+        global_config['_sip25519_realms'] = _build_sip25519_realms(
+            global_config)
+        # Opt-in sip25519 UAC client credential + peer pins.
+        # None by default -> the classic Digest behavior is unchanged.
+        # The client key is loaded into memory only and never logged.
+        from sippy.Security.Sip25519.config import (
+            sip25519_uac_config, Sip25519ConfigError)
+        try:
+            global_config['_sip25519_uac'] = sip25519_uac_config(global_config)
+        except Sip25519ConfigError:
+            raise
+        except Exception as exception:
+            raise Sip25519ConfigError('sip25519 uac configuration: %s' % exception)
+        # SIGHUP keeps the historical, unconditional
+        # disconnect-all semantics (operator-visible signal semantics
+        # must not depend on whether a sip25519 section is present).
+        # The live reload is exposed through the management CLI
+        # (SimpleAPI 'sip25519_reload' command) and the
+        # CallMap.sip25519_reload API.
         Signal(SIGHUP, self.discAll, SIGHUP)
         Signal(SIGUSR2, self.toggleDebug, SIGUSR2)
         Signal(SIGPROF, self.safeRestart, SIGPROF)
@@ -455,6 +912,36 @@ class CallMap(object):
         else:
             req_source = stran[0][0]
         return req_source if (aips is None or req_source in aips) else None
+
+    def sip25519_reload(self, cfg_file):
+        """Live reload of the [sip25519] trust/pin configuration.
+
+        Parses cfg_file with a FRESH MyConfigParser (no merge: a section
+        removed from the new file is genuinely gone), validates it
+        completely, then atomically swaps the running configuration via
+        sip25519_reload_config().  A failed load keeps the previous
+        configuration untouched (fail-closed).  Returns (ok, secret-free
+        summary); key material is never logged.  In-flight challenges
+        survive only when the long-term server key is unchanged (the
+        authenticator is reused); a changed server key means fresh nonce
+        state, so outstanding old-key nonces are rejected cleanly.
+        """
+        from sippy.MyConfigParser import MyConfigParser
+        # Fail-closed and exception-safe: any failure (unreadable file,
+        # invalid config, ...) keeps the previous configuration and is
+        # reported secret-free to the log and the caller (ok=False, msg).
+        # This method never raises, so no caller (CLI command, operator
+        # script) can crash or stop the event loop through it.
+        try:
+            new_config = MyConfigParser()
+            new_config.read(cfg_file)
+            ok, msg = sip25519_reload_config(self.global_config, new_config)
+        except Exception as e:
+            ok, msg = (False, 'sip25519 reload failed, keeping previous '
+                            'configuration: %s' % e)
+        # Secret-free log line (b2bua logging path: logger.write).
+        self.global_config['_sip_logger'].write(msg)
+        return (ok, msg)
 
     def recvRequest(self, req, sip_t):
         try:
@@ -486,21 +973,47 @@ class CallMap(object):
             remote_ip = via.getTAddr()[0] if req_source != SRC_WSS else source[0]
 
             challenge = None
+            sip25519_challenges = []
             if self.global_config['auth_enable']:
                 # Prepare challenge if no authorization header is present.
                 # Depending on configuration, we might try remote ip auth
                 # first and then challenge it or challenge immediately.
+                sip25519_rcfg = None
+                if self.global_config.getdefault('_sip25519_realms', None) \
+                  and req.countHFs('authorization') == 0:
+                    sip25519_rcfg = self.global_config['_sip25519_realms'].get(req.getRURI().host.lower())
+                    if sip25519_rcfg is not None:
+                        # One WWW-Authenticate per configured sip25519
+                        # algorithm.  build_challenge() also mints
+                        # and records the nonce, so the challenge and the
+                        # nonce state stay in sync.
+                        for authenticator in sip25519_rcfg['authenticators']:
+                            sip25519_challenges.append(
+                                SipHeader(body = authenticator.build_challenge()[0]))
                 if self.global_config['digest_auth'] and \
                   req.countHFs('authorization') == 0:
                     challenge = SipHeader(name = 'www-authenticate')
                     challenge.getBody().realm = req.getRURI().host
+                # A realm configured 'local' challenges
+                # immediately with the sip25519 algorithm(s) and never
+                # contacts RADIUS.
+                if sip25519_rcfg is not None and \
+                  sip25519_rcfg['mode'] == 'local' and \
+                  req.countHFs('authorization') == 0:
+                    resp = req.genResponse(401, 'Unauthorized')
+                    for hf in sip25519_challenges:
+                        resp.appendHeader(hf)
+                    return (resp, None, None)
                 # Send challenge immediately if digest is the
                 # only method of authenticating
                 if challenge != None and self.global_config.getdefault('digest_auth_only', False):
                     resp = req.genResponse(401, 'Unauthorized')
+                    # mixed realm: offer the sip25519 algorithm(s) on the
+                    # same 401
+                    for hf in sip25519_challenges:
+                        resp.appendHeader(hf)
                     resp.appendHeader(challenge)
                     return (resp, None, None)
-
             pass_headers = []
             for header in self.global_config['_pass_headers']:
                 hfs = req.getHFs(header)
@@ -513,6 +1026,7 @@ class CallMap(object):
                 self.global_config['_pre_auth_proc'](cc, req)
 
             cc.challenge = challenge
+            cc.sip25519_challenges = sip25519_challenges if sip25519_challenges else None
             rval = cc.uaA.recvRequest(req, sip_t)
             self.ccmap.append(cc)
             return rval
@@ -748,6 +1262,8 @@ def main_func():
             continue
         if o in ('-C', '--config'):
             global_config.read(a.strip())
+            # Record the config file for explicit management-CLI reloads.
+            global_config['_sip25519_cfg_file'] = a.strip()
             continue
         if o.startswith('--'):
             global_config.check_and_set(o[2:], a)

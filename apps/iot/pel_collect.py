@@ -44,18 +44,51 @@ from sippy.SipLogger import SipLogger
 
 from IoTUAS import IoTUAS
 
+# Optional REGISTER credentials use the shared [sip25519] parser and key
+# loader (0600 permissions; no key logging). R25519 and server-proof policy
+# are configured locally, with no wire signaling. No flag preserves Digest.
+def load_sip25519_config(path):
+    """Load the optional [sip25519] config file.  Returns a
+    MyConfigParser with the section; raises Sip25519ConfigError
+    (secret-free message: path/reason only, never key material)."""
+    import os as _os
+    from sippy.MyConfigParser import MyConfigParser
+    from sippy.Security.Sip25519.config import Sip25519ConfigError
+    if not _os.path.isfile(path):
+        raise Sip25519ConfigError(
+            'sip25519 config: %s is not a readable file' % path)
+    cfg = MyConfigParser()
+    try:
+        cfg.read(path)
+    except ValueError:
+        # The INI parsed, but the [sip25519] section failed validation
+        # (unknown or invalid option).  The message is accurate without
+        # echoing the untrusted option name.
+        raise Sip25519ConfigError(
+            'sip25519 config: %s contains an unknown or invalid '
+            '[sip25519] option' % path)
+    except Exception:
+        raise Sip25519ConfigError(
+            'sip25519 config: %s is not a valid INI file' % path)
+    if not cfg.has_section('sip25519'):
+        raise Sip25519ConfigError(
+            'sip25519 config: %s has no [sip25519] section' % path)
+    return cfg
+
 if __name__ == '__main__':
     try:
-        opts, args = getopt(sys.argv[1:], 'fl:p:n:L:s:u:P:i:')
+        opts, args = getopt(sys.argv[1:], 'fl:p:n:L:s:u:P:i:S:',
+                            ['sip25519-config='])
     except GetoptError:
         print('usage: pel_collect.py [-l addr] [-p port] [-n addr] [-f] [-L logfile] [-u authname [-P authpass]]\n' \
-          '                   [-i pidfile]')
+          '                   [-i pidfile] [-S sip25519-config-file | --sip25519-config sip25519-config-file]')
         sys.exit(1)
     laddr = None
     lport = None
     sdev = None
     authname = None
     authpass = None
+    sip25519_cfgfile = None
     logfile = '/var/log/pel_collect.log'
     pidfile = None
     global_config = {'nh_addr':['192.168.0.102', 5060]}
@@ -87,6 +120,8 @@ if __name__ == '__main__':
             authpass = a
         elif o == '-i':
             pidfile = a
+        elif o == '-S' or o == '--sip25519-config':
+            sip25519_cfgfile = a
 
     if not foreground:
         daemonize(logfile)
@@ -106,7 +141,22 @@ if __name__ == '__main__':
         global_config['_sip_port'] = lport
     global_config['_sip_logger'] = SipLogger('pel_collect')
 
-    iua = IoTUAS(global_config, authname, authpass)
+    # Opt-in sip25519 REGISTER credential.  Without the flag this
+    # is None and the behavior is exactly the old classic one.  A
+    # configured but invalid credential/pin fails closed at startup with
+    # a secret-free error (no silent downgrade to classic).
+    sip25519_cfg = None
+    from sippy.Security.Sip25519.config import Sip25519ConfigError
+    try:
+        if sip25519_cfgfile != None:
+            sip25519_cfg = load_sip25519_config(sip25519_cfgfile)
+            iua = IoTUAS(global_config, authname, authpass,
+                         sip25519_config = sip25519_cfg)
+        else:
+            iua = IoTUAS(global_config, authname, authpass)
+    except Sip25519ConfigError as e:
+        print('sip25519: %s' % e)
+        sys.exit(1)
     #pio = PELIO(lfile)
     #if sdev != None:
     #    pio.sdev = sdev

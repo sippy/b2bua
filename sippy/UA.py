@@ -106,6 +106,22 @@ class UA(object):
     source_address = None
     outbound_proxy = None
     pass_auth = False
+    # Sip25519 UAC credential adapter (Sip25519UACAdapter) or None.
+    # When set, the route REQUIRES sip25519: X25519-HKDF-SHA256 challenges
+    # are answered with the adapter, and an untrusted server key ABORTS
+    # (never downgrades to classic Digest).
+    sip25519_uac = None
+    # bounded per-call authentication attempts (replaces the blanket
+    # countHFs veto); classic keeps its existing one-retry behaviour.
+    MAX_AUTH_RETRIES = 3
+    # R25519 (E4) bounded total NEW transactions per call
+    # leg.  Deliberately raised from 3 to R25519_MAX_TX (6): a full
+    # proxy(407)+server(401) flow needs prechallenge + proxy full +
+    # server challenge + server full, and a bounded fresh-E4 recovery
+    # adds one more.  The proof gate is NOT relaxed; the bound is
+    # explicit and finite (no unlimited challenge cycling).
+    from sippy.Security.Sip25519.auth_flow import R25519_MAX_TX as \
+        MAX_R25519_TX
     pending_tr = None
     tr = None
     late_media = False
@@ -162,6 +178,22 @@ class UA(object):
         else:
             self.lTag = token_hex(16)
         self.reqs = {}
+        # Per-UA (per call leg) count of sip25519 challenge
+        # responses sent.  Every retry is a new transaction with a new
+        # CSeq, so a per-cseq counter would never reach the bound and a
+        # server that keeps challenging would loop forever; the per-UA
+        # counter caps the total retries per call leg.
+        self._sip25519_retries = 0
+        # R25519-SCHNORR-SHA256 (E4, draft 9.1) per-leg
+        # state (see sippy.Security.Sip25519.auth_flow.r25519_e4_new_state
+        # for the shape: bounded tx budget, the single prechallenge-sent
+        # flag, the remembered per-leg client-challenge and the
+        # per-auth-scope credentials carried across 407->401 with an
+        # incremented nc).  A 2xx on a prechallenge-only request does NOT
+        # count as authentication success (tracked via prech cseqs).
+        from sippy.Security.Sip25519.auth_flow import r25519_e4_new_state
+        self._r25519 = r25519_e4_new_state()
+        self._r25519_prech_cseqs = {}
         self.extra_headers = extra_headers
         self.expire_time = expire_time
         self.no_progress_time = no_progress_time
@@ -182,6 +214,14 @@ class UA(object):
             self.disconnect_ts = rtime
         else:
             self.disconnect_ts = MonoTime()
+
+    def setSip25519(self, adapter):
+        """Attach a sip25519 UAC credential adapter
+        (sippy.Security.Sip25519.auth_flow.Sip25519UACAdapter) or None to
+        disable.  ``pass_auth`` remains a pure pass-through and is never a
+        signing credential."""
+        assert self.state is None, "Cannot set authentication after UA has been created"
+        self.sip25519_uac = adapter
 
     def recvRequest(self, req, sip_t):
         #print('Received request %s in state %s instance %s' % (req.getMethod(), self.state, self))
@@ -213,6 +253,17 @@ class UA(object):
         return None
 
     def processChallenge(self, resp, cseq, ch_hfname, auth_hfname, extra_headers):
+        # Sip25519 UAC (X25519-HKDF-SHA256).  When the route has a
+        # sip25519 credential, the challenge is answered with the adapter
+        # and the route NEVER downgrades to classic Digest.  401 uses
+        # ``authorization`` and 407 uses ``proxy-authorization`` (selected
+        # by the caller via ``auth_hfname``); ``pass_auth`` is unchanged
+        # (a pure pass-through, never a signing credential).
+        if self.sip25519_uac is not None:
+            return self._processSip25519Challenge(
+                resp, cseq, ch_hfname, auth_hfname, extra_headers)
+        # classic (unchanged): username+password gate and the existing
+        # one-retry behaviour.
         if self.username == None or self.password == None or \
           self.reqs[cseq].countHFs(auth_hfname) != 0:
             return False
@@ -233,19 +284,275 @@ class UA(object):
     _challenge_hfs = {401: ('www-authenticate', 'authorization'),
                       407: ('proxy-authenticate', 'proxy-authorization')}
 
+    def _processSip25519Challenge(self, resp, cseq, ch_hfname, auth_hfname,
+                                  extra_headers):
+        """Answer a 401/407 challenge with sip25519.
+
+        Bounded per-UA attempt state (no infinite retries): the counter
+        is per call leg (per UA), NOT per cseq, because every retry is a
+        new transaction with a new CSeq.  The server-pubkey
+        trust check happens inside the adapter BEFORE any secret
+        operation; an untrusted key ABORTS (returns False, no request
+        sent, no classic fallback, no further retries).
+        """
+        if self._sip25519_retries >= self.MAX_AUTH_RETRIES:
+            # release the stale request entry on the
+            # bound/abort paths (only the success path used to del it).
+            del self.reqs[cseq]
+            return False
+        # Select a challenge the local sip25519 registry can answer.
+        challenge = None
+        for ch in resp.getHFBodys(ch_hfname):
+            if self.sip25519_uac.is_sip25519(ch):
+                challenge = ch
+                break
+        if challenge is None:
+            # Route requires sip25519 but the server offered only a
+            # classic challenge: never downgrade to classic.
+            del self.reqs[cseq]
+            return False
+        # finalize the body to the exact string the transport
+        # will transmit (SipMsg.localStr -> body.localStr(local_addr);
+        # a parsed SDP may rewrite addresses) and hash exactly those
+        # octets: qop=auth-int binds to the bytes on the wire.
+        body = self.lSDP
+        if body is None:
+            body_octets = b''
+        else:
+            # the AUTHORITATIVE current-body -> exact wire
+            # octets mapping (MsgBody.localStr(as_bytes=True)) -- the SAME
+            # mapping the transport uses in SipMsg.localStr(as_bytes=True),
+            # so qop=auth-int binds exactly the bytes that will be
+            # transmitted (the exact wire octets of an unparsed body while
+            # its content is unchanged; the UTF-8 encoding of the finalized
+            # body string otherwise, SDP address rewrite included).  Finalize
+            # first so the re-baked body is what the re-INVITE transmits.
+            # (upstream master carries exact body octets natively in
+            # MsgBody.content as bytes, so no raw_octets carrier is needed
+            # here.)
+            self._finalize_body_for_wire(body)
+            body_octets = self.lSDP.localStr(self._wire_local_addr(),
+              as_bytes = True)
+        # R25519-SCHNORR-SHA256 challenges take the E4 path
+        # (server proof verification against the LOCALLY REMEMBERED
+        # client-challenge before any client secret operation).
+        if str(challenge.algorithm) == self.sip25519_uac.ALGO_R25519:
+            return self._processR25519Challenge(
+                cseq, challenge, auth_hfname, extra_headers, body_octets)
+        try:
+            auth = self.sip25519_uac.build(
+                challenge, 'INVITE', str(self.rTarget), body_octets)
+        except Exception:
+            # DowngradeAbortError (untrusted server key) or any structural
+            # failure: ABORT.  No secret operation was completed, no
+            # classic fallback, no further retry.
+            self._sip25519_retries = self.MAX_AUTH_RETRIES
+            del self.reqs[cseq]
+            return False
+        self._sip25519_retries += 1
+        # the 407 (proxy-authenticate) retry must carry
+        # Proxy-Authorization; genRequest appends the header under
+        # auth_hfname for the sip25519 path.
+        req = self.genRequest('INVITE', self.lSDP, (challenge, None),
+                              extra_headers = extra_headers, auth_header = auth,
+                              auth_hfname = auth_hfname)
+        self.newUacTransaction(req, req_extra_headers = extra_headers)
+        del self.reqs[cseq]
+        return True
+
+    def _processR25519Challenge(self, cseq, challenge, auth_hfname,
+                                extra_headers, body_octets):
+        """Answer an R25519-SCHNORR-SHA256 challenge (E4,
+        draft 9.1/9.3).
+
+        The UAC proactively sent the initial request with a prechallenge
+        Authorization (algorithm + client-challenge only) and REMEMBERED
+        the client-challenge bytes bound to that request's CSeq.  On the
+        401/407 the server-pubkey pin check runs first (in the
+        strategy path, before any secret operation), then the provided
+        server-response is ALWAYS verified against the remembered
+        client-challenge (even when the local policy makes the proof
+        optional); the local require_server_proof policy aborts a
+        challenge carrying no proof.  Any failure ABORTS the leg: no
+        client secret operation, no classic fallback, no further
+        retry.  Bounded: at most MAX_R25519_TX new R25519 transactions
+        per call leg (prechallenge + up to two authorization attempts,
+        covering 401 and 407-then-401).
+
+        A challenge that arrives for a request that carried no
+        prechallenge (the server challenged a bare request) triggers the
+        discovery fallback: one prechallenge round-trip, then the same
+        bounded path.
+        """
+        adapter = self.sip25519_uac
+        state = self._r25519
+        # F-4: the proactive prechallenge is sent only on the leg's FIRST
+        # request (genRequest).  If this challenge arrived before any
+        # prechallenge was sent (a bare request was challenged), perform
+        # the single bounded discovery prechallenge round-trip.
+        if not state['prech_sent']:
+            req = self.genRequest('INVITE', self.lSDP, None,
+                                  extra_headers = extra_headers)
+            self.newUacTransaction(req, req_extra_headers = extra_headers)
+            del self.reqs[cseq]
+            return True
+        # E4 challenge handling via the shared per-leg state machine: the
+        # server pin + server proof are verified BEFORE any client secret
+        # operation, the re-challenged scope gets a fresh credential, and
+        # every surviving already-authenticated scope is re-presented with
+        # an incremented nc (RFC 3261: a request satisfying both
+        # challenges carries both credentials).
+        from sippy.Security.Sip25519.auth_flow import \
+            r25519_e4_challenge_action
+        action, payload = r25519_e4_challenge_action(
+            state, adapter, challenge, auth_hfname, 'INVITE',
+            str(self.rTarget), body_octets)
+        if action == 'abort':
+            # Untrusted pin / missing-required / invalid / unbound proof
+            # or bound exhausted: ABORT (no secret operation, no classic
+            # fallback, no further retry).
+            self._r25519_cleanup()
+            del self.reqs[cseq]
+            return False
+        if action == 'prechallenge':
+            # Bounded fresh-E4 recovery for the challenged scope: a
+            # proofless rechallenge of an already-authenticated scope
+            # (the accepted UAS _fail shape).  Re-attach the leg's
+            # prechallenge (client-challenge) so the challenger can issue
+            # a fresh bound proof.  Reuse leg_cc: one canonical
+            # client-challenge per leg (no fresh randomness, no scope-cc
+            # change, no client secret operation).  At most one per scope.
+            if state['leg_cc'] is None:
+                self._r25519_cleanup()
+                del self.reqs[cseq]
+                return False
+            from sippy.Security.Sip25519.auth_flow import \
+                r25519_prechallenge_header
+            # Build the correct header type directly from the clean wire
+            # (parsed=False); do NOT cself-wrap (that would emit
+            # nonce="None"/response="None" garbage for a prechallenge).
+            pre = r25519_prechallenge_header(state['leg_cc'], payload)
+            state['tx'] += 1
+            self._r25519_prech_cseqs[self.lCSeq] = True
+            req = self.genRequest('INVITE', self.lSDP, None,
+                                  extra_headers = extra_headers,
+                                  extra_auth_headers = [(payload, pre)])
+            self.newUacTransaction(req, req_extra_headers = extra_headers)
+            del self.reqs[cseq]
+            return True
+        # action == 'send': attach the re-challenged scope's fresh
+        # credential (first) + every surviving scope's regenerated
+        # credential (rest) and send.  genRequest wraps the first header
+        # for the proxy case; wrap the surviving proxy credentials here.
+        first_name, first_auth = payload[0]
+        rest = []
+        for (nm, au) in payload[1:]:
+            # Every proxy-scope header in this list must be emitted as
+            # Proxy-Authorization on the wire.  The UAC builder returns a
+            # CLEAN-WIRE (parsed=False) generic SipAuthorization for the
+            # absent-username form; a generic SipAuthorization serializes
+            # under its own canonical name ('Authorization'), so a
+            # re-presented surviving proxy credential would be mis-addressed
+            # and the proxy would re-challenge (bounded recovery loop).
+            # as_proxy_auth re-wraps clean-wire headers from their exact
+            # wire bytes and cself-copies parsed ones, and is idempotent
+            # for headers that already carry the proxy type (e.g. a
+            # pending-scope prechallenge built by r25519_prechallenge_header).
+            if nm == 'proxy-authorization':
+                from sippy.SipProxyAuthorization import as_proxy_auth
+                au = as_proxy_auth(au)
+            rest.append((nm, au))
+        # cqop=(challenge, None): the pre-built first_auth is appended
+        # (the classic genAuthHF branch is skipped; the body hash was
+        # finalized inside adapter.build).
+        req = self.genRequest('INVITE', self.lSDP, (challenge, None),
+                              extra_headers = extra_headers,
+                              auth_header = first_auth,
+                              auth_hfname = first_name,
+                              extra_auth_headers = rest)
+        self.newUacTransaction(req, req_extra_headers = extra_headers)
+        state['tx'] += 1
+        del self.reqs[cseq]
+        return True
+
+    def _r25519_cleanup(self):
+        """(E4): terminal / CANCEL / abort cleanup -- drop all
+        remembered client-challenges and the per-leg R state (no stale
+        cross-leg/peer challenge).  Safe for X25519 legs (clears empty
+        state)."""
+        if self.sip25519_uac is not None:
+            self.sip25519_uac.clear_challenges()
+        from sippy.Security.Sip25519.auth_flow import r25519_e4_new_state
+        self._r25519 = r25519_e4_new_state()
+        self._r25519_prech_cseqs = {}
+
+    def _wire_local_addr(self):
+        """the local address the TM will use when serializing
+        this UA's requests (same selection as
+        SipTransactionManager.newTransaction: ``userv.getSIPaddr()``).
+        Used only to finalize the body serialization."""
+        tm = self.global_config['_sip_tm']
+        address, transport = self.rAddr
+        transport = str(transport)
+        if transport == 'udp':
+            return tm.l4r.getServer(address).getSIPaddr()
+        if transport in ('ws', 'wss'):
+            return tm.global_config['_wss_server'].getSIPaddr()
+        raise ValueError('Unsupported SIP transport: %s' % transport)
+
+    def _finalize_body_for_wire(self, body):
+        """Finalize the request body so the qop=auth-int
+        hash is over exactly the octets the transport transmits.
+
+        The TM serializes a request with ``msg.localStr(userv
+        .getSIPaddr(), compact=...)`` (SipMsg.localStr ->
+        ``body.localStr(local_addr, as_bytes=True)``); a parsed SDP body
+        rewrites addresses relative to the local address.  Upstream master
+        carries an unparsed body as its raw wire bytes in ``content``
+        (``localStr(as_bytes=True)`` returns them verbatim), so such a body
+        is left untouched -- no re-bake, no raw carrier needed.  A parsed
+        (e.g. SDP) body is re-baked to a plain-string MsgBody so the
+        transport re-serializes the finalized, address-rewritten form
+        verbatim and the hash binds those exact octets.
+        """
+        from sippy.MsgBody import MsgBody
+        if isinstance(body.content, bytes):
+            return body
+        sbody = body.localStr(self._wire_local_addr())
+        self.lSDP = MsgBody(sbody, body.mtype)
+        return sbody
+
     def recvResponse(self, resp, tr):
         if self.state is None or self.state.dead:
             return
         self.update_ua(resp)
         code, reason = resp.getSCode()
         cseq, method = resp.getHFBody('cseq').getCSeq()
-        if method == 'INVITE' and cseq in self.reqs:
-            cproc = self._challenge_hfs.get(code)
-            if not self.pass_auth and cproc is not None and self.processChallenge(
-              resp, cseq, *cproc, tr.req_extra_headers):
-                return None
-            if code >= 200:
+        # a 401/407 arriving AFTER the caller's CANCEL
+        # (or once the call is dead/disconnecting) must NOT trigger a
+        # new re-authentication INVITE for a cancelled/dead call.
+        if not self.pass_auth and not self.state.dead \
+          and not isinstance(self.state, (self.UacStateCancelling, \
+                                           self.UaStateDisconnected)):
+            if method == 'INVITE' and cseq in self.reqs:
+                cproc = self._challenge_hfs.get(code)
+                if cproc is not None and self.processChallenge(
+                  resp, cseq, *cproc, tr.req_extra_headers):
+                    return None
+        if code >= 200 and code < 300 and method == 'INVITE' \
+          and cseq in self._r25519_prech_cseqs \
+          and not isinstance(self.state, (self.UacStateCancelling, \
+                                          self.UaStateDisconnected)):
+            # (E4, draft 9.1): a success for a prechallenge-only
+            # request does NOT count as authentication: the leg is
+            # failed (no connection, no state progression).
+            self._r25519_cleanup()
+            if cseq in self.reqs:
                 del self.reqs[cseq]
+            self.disconnect(origin = 'auth')
+            return
+        if code >= 200 and cseq in self.reqs:
+            del self.reqs[cseq]
         newstate = self.state.recvResponse(resp, tr)
         if newstate != None:
             self.changeState(newstate)
@@ -258,6 +565,13 @@ class UA(object):
                 self.changeState((UacStateIdle,))
             else:
                 return
+        # (E4): CANCEL/abort -- clean up the remembered
+        # client-challenges and per-leg R state on the terminal/disconnect
+        # event.  This covers the event-driven cancel path (a CANCELled
+        # A-leg forwards a CCEventDisconnect to the O-leg) that does not go
+        # through UA.disconnect(); idempotent with the direct cleanup there.
+        if isinstance(event, CCEventDisconnect):
+            self._r25519_cleanup()
         try:
             newstate = self.state.recvEvent(event)
         except Exception as ex:
@@ -268,6 +582,9 @@ class UA(object):
         self.emitPendingEvents()
 
     def disconnect(self, rtime = None, origin = None):
+        # (E4): CANCEL/disconnect suppresses re-authentication
+        # and cleans up the remembered client-challenge map.
+        self._r25519_cleanup()
         if rtime == None:
             rtime = MonoTime()
         self.equeue.append(CCEventDisconnect(rtime = rtime, origin = origin))
@@ -325,7 +642,8 @@ class UA(object):
             self.event_cb(event, self)
 
     def genRequest(self, method, body = None, cqop = None, \
-      extra_headers = None, max_forwards = None):
+      extra_headers = None, max_forwards = None, auth_header = None, \
+      auth_hfname = None, extra_auth_headers = None):
         if self.outbound_proxy != None:
             target = (self.outbound_proxy, SipConf.my_transport)
         else:
@@ -338,6 +656,41 @@ class UA(object):
                          cseq = self.lCSeq, callid = self.cId, contact = self.lContact,
                          routes = self.routes, target = target, user_agent = self.local_ua,
                          maxforwards = max_forwards_hf)
+        # (E4, draft 9.1): proactive R25519 prechallenge on the
+        # FIRST request of the leg (no cqop, no auth_header): an
+        # Authorization carrying ONLY algorithm + client-challenge (no
+        # realm/uri/username/nonce/response/qop).  The client-challenge
+        # bytes are remembered in the adapter, keyed by this request's
+        # CSeq (retransmissions of the same transaction reuse them; a
+        # new CSeq gets a fresh one).  407 (proxy) context known up
+        # front (outbound_proxy) -> Proxy-Authorization instead.
+        # X25519/classic flows are untouched (is_r25519() is false).
+        if method == 'INVITE' and cqop is None and auth_header is None \
+          and self.sip25519_uac is not None \
+          and self.sip25519_uac.is_r25519() \
+          and not self._r25519['prech_sent']:
+            pre, cc = self.sip25519_uac.prechallenge_header(
+                method, str(self.rTarget))
+            hname = 'proxy-authorization' if self.outbound_proxy is not None \
+                else 'authorization'
+            if hname == 'proxy-authorization':
+                # a clean-wire (unparsed) prechallenge must not
+                # be cself-wrapped (``otherparams`` is None -> TypeError);
+                # re-wrap from the exact wire bytes instead.
+                from sippy.SipProxyAuthorization import as_proxy_auth
+                pre = as_proxy_auth(pre)
+            # the proactive prechallenge is sent ONCE,
+            # on the leg's first request only.  Subsequent re-INVITEs
+            # (hold/resume/re-SDP) are plain requests (no prechallenge,
+            # no budget charge); a later re-authentication is handled by
+            # the challenge handler (bounded), not by re-sending the
+            # prechallenge here.
+            self._r25519['prech_sent'] = True
+            self._r25519['leg_cc'] = cc
+            self._r25519['tx'] += 1
+            self._r25519_prech_cseqs[self.lCSeq] = True
+            self.sip25519_uac.remember_challenge(self.lCSeq, cc)
+            req.appendHeader(SipHeader(name = hname, body = pre))
         if cqop != None:
             challenge, qop = cqop
             if body is not None and qop == 'auth-int':
@@ -345,9 +698,36 @@ class UA(object):
                 #print(len(sbody), sbody)
             else:
                 sbody = None
-            auth = challenge.genAuthHF(self.username, self.password, method, \
-              str(self.rTarget), sbody, qop)
-            req.appendHeader(SipHeader(body = auth))
+            if auth_header is not None:
+                # Sip25519 UAC pre-built Authorization header (the
+                # body hash was finalized over the exact transmitted
+                # octets before the header was built).  Classic path is
+                # unchanged (auth_header is None).
+                hname = auth_hfname if auth_hfname is not None \
+                    else 'authorization'
+                auth = auth_header
+                if hname == 'proxy-authorization':
+                    # a 407 (proxy-authenticate) retry must
+                    # carry Proxy-Authorization.  The sip25519 header
+                    # object is a generic SipAuthorization (canonical
+                    # name 'Authorization'), so wrap it in the proxy
+                    # variant for wire emission. use the
+                    # safe helper (a clean-wire / absent-username header
+                    # must not be cself-wrapped -- otherparams is None).
+                    from sippy.SipProxyAuthorization import as_proxy_auth
+                    auth = as_proxy_auth(auth)
+                req.appendHeader(SipHeader(name = hname, body = auth))
+            else:
+                auth = challenge.genAuthHF(self.username, self.password, method, \
+                  str(self.rTarget), sbody, qop)
+                req.appendHeader(SipHeader(body = auth))
+        # (E4): re-attach previously obtained auth headers when
+        # retrying across a 407 (proxy) then 401 (server): RFC 3261
+        # requires both Proxy-Authorization and Authorization on the
+        # request that satisfies both challenges.  R25519 path only.
+        if extra_auth_headers is not None:
+            for (name, hdr) in extra_auth_headers:
+                req.appendHeader(SipHeader(name = name, body = hdr))
         if body is not None:
             req.setBody(body)
         if self.extra_headers is not None:

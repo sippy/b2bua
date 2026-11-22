@@ -139,6 +139,28 @@ class B2BSimpleAPI(CLIConnectionManager):
                     continue
             clim.send('OK\n')
             return False
+        if cmd == 'sip25519_reload':
+            # Live reload of the [sip25519] trust/pin
+            # configuration (SIGHUP keeps its historical disconnect-all
+            # semantics; this is the operator reload path).  The summary
+            # is secret-free by construction; on any failure the previous
+            # configuration is kept and the error is reported here and to
+            # the log (never raised, so the loop keeps running).
+            cfg_file = self.global_config.getdefault('_sip25519_cfg_file',
+                                                     None)
+            if not self.global_config.getdefault('_sip25519_realms', None) \
+                    and not self.global_config.getdefault('_sip25519_uac', None):
+                clim.send('ERROR: sip25519 is not configured in this '
+                          'deployment\n')
+                return False
+            if not cfg_file:
+                clim.send('ERROR: no sip25519 configuration file is '
+                          'recorded (started without -C/--config); '
+                          'cannot reload\n')
+                return False
+            ok, msg = ccm.sip25519_reload(cfg_file)
+            clim.send('%s\n' % msg)
+            return False
         clim.send('ERROR: unknown command\n')
         return False
 

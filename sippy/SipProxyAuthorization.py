@@ -31,3 +31,16 @@ class SipProxyAuthorization(SipAuthorization):
 
     def getCanName(self, name, compact = False):
         return 'Proxy-Authorization'
+
+def as_proxy_auth(hdr):
+    """Convert an Authorization header to the Proxy-Authorization variant.
+
+    A clean-wire (unparsed) header is re-wrapped from its EXACT wire bytes
+    (``SipProxyAuthorization(str(hdr))``) -- no field copy, so there is no
+    access to undefined/None fields and no spurious ``username``/``nonce``/
+    ``response`` tokens.  A parsed header uses the field-copy constructor
+    (``cself``).  Returns a ``SipProxyAuthorization``.
+    """
+    if not hdr.parsed:
+        return SipProxyAuthorization(str(hdr))
+    return SipProxyAuthorization(cself = hdr)

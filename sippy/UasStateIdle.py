@@ -85,6 +85,10 @@ class UasStateIdle(UasStateProgressing):
         self.ua.branch = req.getHFBody('via').getBranch()
         event = CCEventTry((self.ua.cId, self.ua.rUri.getUrl().username, req.getRURI().username, body, auth, \
           self.ua.rUri.getUri().name), rtime = req.rtime, origin = self.ua.origin)
+        # Expose the parsed request on the event so the call
+        # controller can reach the request line (method), request URI and
+        # the retained wire octets.  Additive attribute only.
+        event.request = req
         try:
             event.reason_rfc3326 = req.getHFBody('reason')
         except:

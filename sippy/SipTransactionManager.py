@@ -336,6 +336,15 @@ class SipTransactionManager(object):
                 dump_exception(f'can\'t parse SIP request from {ra}', extra = lmsg)
                 self.l1rcache[checksum] = SipTMRetransmitO()
                 return
+            # Expose the immutable wire octets and the
+            # byte-count Content-Length framed body on the request object.
+            # MsgBody.content (a decoded string that init_body may repair
+            # or truncate) is NOT used for these: the retained octets are
+            # the exact bytes received, captured before decode/repair.
+            req.wire_bytes = wire_bytes
+            from sippy.Security.Sip25519.wire import extract_wire_framing
+            req.wire_framing_ok, req.wire_body_octets, req.wire_trailing = \
+                extract_wire_framing(wire_bytes)
             call_id = tids[0][0]
             req.rtime = rtime
             via0 = req.getHFBody('via')

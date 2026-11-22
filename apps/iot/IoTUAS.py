@@ -62,7 +62,8 @@ class IoTUAS(object):
     rserv = None
     ragent = None
 
-    def __init__(self, global_config, authname = None, authpass = None):
+    def __init__(self, global_config, authname = None, authpass = None,
+                 sip25519_config = None):
         self.global_config = global_config
         self.authname = authname
         self.authpass = authpass
@@ -76,8 +77,44 @@ class IoTUAS(object):
         caddr = local4remote(proxy)
         cport = global_config['_sip_port']
         contact = SipURL(username = self.cli, host = caddr, port = cport)
-        ragent = SipRegistrationAgent(global_config, aor, contact, user = self.authname, passw = self.authpass)
-        ragent.doregister()
+        # Opt-in credentials are pinned to the REGISTER next hop. Invalid
+        # credentials or pins fail closed at startup; None preserves Digest.
+        sip25519_uac = None
+        if sip25519_config is not None:
+            sip25519_uac = self.build_sip25519_uac(sip25519_config,
+                                                   str(proxy))
+        # The registration agent owns the adapter (and thus the client
+        # key) for the process lifetime; keep the reference for
+        # lifecycle cleanup.
+        self.ragent = SipRegistrationAgent(global_config, aor, contact,
+            user = self.authname, passw = self.authpass,
+            sip25519_uac = sip25519_uac)
+        self.ragent.doregister()
+
+    @staticmethod
+    def build_sip25519_uac(sip25519_config, peer):
+        """Build a REGISTER adapter pinned to the actual next hop.
+
+        The shared loader validates key permissions and peer pins; invalid
+        configuration raises so the caller can fail closed.
+        """
+        from sippy.Security.Sip25519.config import (
+            sip25519_uac_config, Sip25519ConfigError)
+        from sippy.Security.Sip25519.auth_flow import Sip25519UACAdapter
+        cfg = sip25519_uac_config(sip25519_config)
+        if cfg is None:
+            # An explicitly configured file without a clientkey must
+            # not be ignored: fail closed rather than silently running
+            # classic.
+            raise Sip25519ConfigError(
+                'sip25519: no clientkey configured; the UAC cannot be '
+                'active (refusing to fall back to classic)')
+        return Sip25519UACAdapter(cfg['registry'], cfg['pins'],
+                                  cfg['client_secret'], peer,
+                                  username = cfg['username'],
+                                  # Proof policy is local, not signaled on the wire.
+                                  require_server_proof = cfg[
+                                      'require_server_proof'])
 
     def sess_term(self, ua, rtime, origin, result = 0):
         print('disconnected')
