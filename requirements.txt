@@ -5,3 +5,8 @@ pycryptodome
 websockets
 flask
 flask-login
+# SIP25519 requires the eddsa C extension; PyPI's 0.8.0 is not compatible.
+# v1.0.0 provides X25519 plus the Ristretto255 Schnorr primitives required
+# for R25519 (schnorr_prove / scalar_reduce_wide / ristretto255_*).
+# Python packaging lives in python/, so the subdirectory fragment is required.
+eddsa @ git+https://github.com/sobomax/py-eddsa.git@v1.0.0#subdirectory=python

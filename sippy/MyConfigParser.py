@@ -116,11 +116,43 @@ class MyConfigParser(RawConfigParser):
     _default_section = None
     _private_keys = None
 
-    # Non-default configuration sections: section name -> option table
-    # in the same format as SUPPORTED_OPTIONS.  Values stay in their own
-    # section (not merged into the default one) and are validated by
-    # read().  Read them with get_sectiondefault().
-    SECTION_OPTIONS = {}
+    # Non-default configuration sections.  Each section has its own option
+    # table; values stay in their own section (not merged into the default
+    # one).  The sip25519 section is opt-in: when absent, classic Digest /
+    # RADIUS behavior is unchanged (default mode is 'radius').
+    SECTION_OPTIONS = {
+        'sip25519': {
+            'mode':        ('S', 'SIP25519 authentication mode: radius (default, '
+                              'classic behavior), local, or mixed'),
+            'realm':       ('S', 'SIP realm for SIP25519 public-key authentication'),
+            'keyfile':     ('S', 'path to the SIP25519 public trust keyfile'),
+            'peerkeyfile': ('S', 'path to the SIP25519 server peer-pin keyfile '
+                              '(outbound side)'),
+            'serverkey':   ('S', 'path to the realm SIP25519 server private '
+                              'key (0600, 32 raw octets; never logged)'),
+            # UAC-side options (client credential + username), so a
+            # production config file can carry them through the shared
+            # parser (the shared helper
+            # sippy.Security.Sip25519.config.sip25519_uac_config reads
+            # them; no clientkey => UAC inactive).
+            'clientkey':   ('S', 'path to the long-term X25519 client private '
+                              'key (0600, 32 octets)'),
+            'username':    ('S', 'optional username for the sip25519 UAC '
+                              'signature'),
+            # UAC local policy for the R25519 server
+            # challenge proof (draft 9.3 "required by local policy").
+            # Pure local config: NO wire signaling, no invented
+            # parameter.  Ignored by the X25519 strategies.
+            'require_server_proof': ('B', 'sip25519 UAC local policy: '
+                              'require server-response in R25519 '
+                              'challenges (no wire signaling)'),
+            # Opt-in algorithm list (UAS per-realm + UAC).  A
+            # space/comma-separated list of algorithm tokens; absent or
+            # empty means the X25519-HKDF-SHA256 default.
+            'algos':       ('S', 'space/comma-separated list of sip25519 '
+                              'algorithms (default: X25519-HKDF-SHA256)'),
+        },
+    }
 
     def __init__(self, default_section = 'general'):
         self._default_section = default_section

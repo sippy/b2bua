@@ -112,8 +112,16 @@ class SipAuthorization(SipGenericHF):
     def __str__(self):
         if not self.parsed:
             return self.body
-        rval = 'Digest username="%s",realm="%s",nonce="%s",uri="%s",response="%s"' % \
-               (self.username, self.realm, self.nonce, self.uri, self.response)
+        # An absent username is ZERO-LENGTH and the wire
+        # form must NOT carry a spurious username token.  Emit the username
+        # parameter only when it is present; a parsed header with no
+        # username (username=None) must re-serialize without one.
+        if self.username is not None:
+            rval = 'Digest username="%s",realm="%s",nonce="%s",uri="%s",response="%s"' % \
+                   (self.username, self.realm, self.nonce, self.uri, self.response)
+        else:
+            rval = 'Digest realm="%s",nonce="%s",uri="%s",response="%s"' % \
+                   (self.realm, self.nonce, self.uri, self.response)
         if self.algorithm != None:
             rval += ',algorithm=%s' % (self.algorithm,)
         if self.qop != None:
