@@ -117,6 +117,8 @@ class UA(object):
     if 'UacStateTrying' not in globals(): from sippy.UacStateTrying import UacStateTrying
     if 'UacStateRinging' not in globals(): from sippy.UacStateRinging import UacStateRinging
     if 'UasStateRinging' not in globals(): from sippy.UasStateRinging import UasStateRinging
+    if 'UasStatePreConnect' not in globals(): from sippy.UasStatePreConnect import UasStatePreConnect
+    if 'UasStatePreConnectNoWait' not in globals(): from sippy.UasStatePreConnectNoWait import UasStatePreConnectNoWait
     if 'UaStateFailed' not in globals(): from sippy.UaStateFailed import UaStateFailed
     if 'UaStateConnected' not in globals(): from sippy.UaStateConnected import UaStateConnected
     if 'UacStateCancelling' not in globals(): from sippy.UacStateCancelling import UacStateCancelling
@@ -559,6 +561,9 @@ class UA(object):
 
     def cleanup(self):
         pass
+
+    def onEarlyUasDisconnect(self, event):
+        return 500, 'Disconnected'
 
     def startExpireTimer(self, rtime):
         """Arm expiry from setup, or from the triggering event when configured."""

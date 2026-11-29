@@ -38,10 +38,6 @@ class UacStateUpdating(UaStateGeneric):
     connected = True
     _tr_done = False
 
-    def _recvRequestInvite(self, req, sip_t):
-        req.sendResponse(491, 'Request Pending')
-        return None
-
     def _recvRequestBye(self, req):
         if not self._tr_done:
             self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
@@ -51,7 +47,7 @@ class UacStateUpdating(UaStateGeneric):
         return self._disconnectFromRequest(req)
 
     recv_request_handlers = {
-      'INVITE': _recvRequestInvite,
+      'INVITE': UaStateGeneric._recvRequestInvitePending,
       'BYE': _recvRequestBye,
     }
 

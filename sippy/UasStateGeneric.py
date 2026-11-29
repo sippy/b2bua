@@ -68,7 +68,7 @@ class UasStateGeneric(UaStateGeneric):
         self.ua.lSDP = body
         return (code, reason, body)
 
-    def _recvEventRedirect(self, event, eh):
+    def _recvEventRedirect(self, event, eh, ack_wait = False):
         scode = event.getData()
         contacts = None
         if scode is None:
@@ -76,14 +76,14 @@ class UasStateGeneric(UaStateGeneric):
         elif scode[3] is not None:
             contacts = tuple(SipContact(address = x) for x in scode[3])
         self.ua.sendUasResponse(scode[0], scode[1], scode[2], contacts, \
-          extra_headers = eh)
+          extra_headers = eh, ack_wait = ack_wait)
         return scode
 
-    def _sendFailResponse(self, event, eh):
+    def _sendFailResponse(self, event, eh, ack_wait = False):
         scode = event.getData()
         if scode is None:
             scode = (500, 'Failed')
-        self.ua.sendUasResponse(scode[0], scode[1], extra_headers = eh)
+        self.ua.sendUasResponse(scode[0], scode[1], extra_headers = eh, ack_wait = ack_wait)
         return scode
 
     def _cancelExpireTimer(self):

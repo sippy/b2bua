@@ -96,6 +96,21 @@ the other endpoint (17).
 
 The session ends.
 
+### UAS transitions while waiting for ACK
+
+| State | Call-control event | State after the final INVITE response |
+| --- | --- | --- |
+| Trying or Ringing | Connect | PreConnectNoWait (notify connection now) |
+| Trying or Ringing | PreConnect | PreConnect (notify connection on ACK) |
+| Updating | Connect, Fail, or Redirect | PreConnectNoWait (dialog remains up) |
+| Updating | PreConnect | PreConnect (process the answer in the ACK) |
+
+Both states return `491 Request Pending` to an incoming re-INVITE and hold the
+latest outgoing media update until the ACK arrives. On ACK, both enter
+Connected and replay that update. Only PreConnect consumes the ACK body and
+emits a Connect event; PreConnectNoWait does not repeat connection callbacks
+or restart the credit timer.
+
 ## B2BUA Implementations
 
 ### Simple B2BUA

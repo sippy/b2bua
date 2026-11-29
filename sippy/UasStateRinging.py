@@ -27,7 +27,7 @@
 from sippy.UaStateGeneric import UaStateGeneric
 from sippy.UasStateProgressing import UasStateProgressing
 from sippy.CCEvents import CCEventRing, CCEventConnect, CCEventFail, CCEventRedirect, \
-  CCEventDisconnect, CCEventPreConnect
+  CCEventDisconnect, CCEventPreConnect, CCEventInfo
 
 class UasStateRinging(UasStateProgressing):
     sname = 'Ringing(UAS)'
@@ -39,6 +39,9 @@ class UasStateRinging(UasStateProgressing):
         super().__init__(ua)
 
     def _recvEventRing(self, event, eh):
+        scode = event.getData()
+        if scode is not None and scode[0] == 100:
+            return None
         code = super()._recvEventRing(event, eh)
         if code is None:
             return None
@@ -55,6 +58,7 @@ class UasStateRinging(UasStateProgressing):
       CCEventRedirect: UasStateProgressing._recvEventRedirect,
       CCEventFail: UasStateProgressing._recvEventFail,
       CCEventDisconnect: UasStateProgressing._recvEventDisconnect,
+      CCEventInfo: UasStateProgressing._recvEventInfo,
     }
 
     def _recvRequestBye(self, req):
@@ -67,5 +71,6 @@ class UasStateRinging(UasStateProgressing):
 
     recv_request_handlers = {
       'BYE': _recvRequestBye,
+      'INFO': UaStateGeneric._recvRequestInfo,
       'UPDATE': UaStateGeneric._recvRequestUpdate,
     }

@@ -35,21 +35,20 @@ class UasStateProgressing(UasStateGeneric):
         if cdata is None:
             return None
         code, reason, body = cdata
-        self.ua.sendUasResponse(code, reason, body, (self.ua.lContact,), ack_wait = False, \
-          extra_headers = eh)
+        self.ua.sendUasResponse(code, reason, body, (self.ua.lContact,), \
+          extra_headers = eh, ack_wait = True)
         self._cancelExpireTimer()
         self.ua.startCreditTimer(event.rtime)
         self.ua.connect_ts = event.rtime
-        return (self.ua.UaStateConnected, self.ua.conn_cbs, event.rtime, event.origin)
+        return (self.ua.UasStatePreConnectNoWait, self.ua.conn_cbs, event.rtime, event.origin)
 
     def _recvEventPreConnect(self, event, eh):
         cdata = self._getConnectData(event)
         if cdata is None:
             return None
         code, reason, body = cdata
-        self.ua.sendUasResponse(code, reason, body, (self.ua.lContact,), ack_wait = True, \
-          extra_headers = eh)
-        return (self.ua.UaStateConnected,)
+        self.ua.sendUasResponse(code, reason, body, (self.ua.lContact,), ack_wait = True)
+        return (self.ua.UasStatePreConnect,)
 
     def _recvEventRedirect(self, event, eh):
         scode = super()._recvEventRedirect(event, eh)
@@ -66,7 +65,8 @@ class UasStateProgressing(UasStateGeneric):
     def _recvEventDisconnect(self, event, eh):
         #import sys, traceback
         #traceback.print_stack(file = sys.stdout)
-        self.ua.sendUasResponse(500, 'Disconnected', extra_headers = eh)
+        code, reason = self.ua.onEarlyUasDisconnect(event)
+        self.ua.sendUasResponse(code, reason, extra_headers = eh)
         self._cancelExpireTimer()
         self.ua.setDisconnectTs(event.rtime)
         return (self.ua.UaStateDisconnected, self.ua.disc_cbs, event.rtime, event.origin, self.ua.last_scode)

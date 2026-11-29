@@ -54,6 +54,9 @@ class UaStateGeneric(object):
             return handler(self, req)
         return None
 
+    def recvACK(self, req):
+        return None
+
     def recvResponse(self, resp, tr):
         return None
 

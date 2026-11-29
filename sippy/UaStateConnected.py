@@ -126,31 +126,11 @@ class UaStateConnected(UaStateGeneric):
       'UPDATE': UaStateGeneric._recvRequestOptions,
     }
 
-    def recvACK(self, req):
-        body = req.getBody()
-        scode = ('ACK', 'ACK', body)
-        event = CCEventConnect(scode, rtime = req.rtime, origin = self.ua.origin)
-        self.ua.cancelExpireTimer()
-        self.ua.cancelCreditTimer() # prevent timer leak on body-less re-INVITE
-        self.ua.startCreditTimer(req.rtime)
-        self.ua.connect_ts = req.rtime
-        for callback in self.ua.conn_cbs:
-            callback(self.ua, req.rtime, self.ua.origin)
-        if body is not None:
-            body = self.ua.filter_remote_sdp(body, partial(self.ua.delayed_remote_sdp_update, event))
-            if body is None:
-                return None
-            self.ua.rSDP = body.getCopy()
-        else:
-            self.ua.rSDP = None
-        self.ua.equeue.append(event)
-        return None
-
     def _recvEventUpdate(self, event, eh):
         body = event.getData()
         fake_laddr = (('127.0.0.1', None), None)
-        if (self.ua.lSDP.localStr(fake_laddr, as_bytes=True) ==
-            body.localStr(fake_laddr, as_bytes=True)):
+        if (self.ua.lSDP is not None and body is not None and
+            self.ua.lSDP.localStr(fake_laddr, as_bytes=True) == body.localStr(fake_laddr, as_bytes=True)):
             if self.ua.rSDP is not None:
                 self.ua.equeue.append(CCEventConnect((200, 'OK', self.ua.rSDP.getCopy()), \
                     rtime = event.rtime, origin = event.origin))

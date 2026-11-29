@@ -25,7 +25,8 @@
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from sippy.UasStateGeneric import UasStateGeneric
-from sippy.CCEvents import CCEventDisconnect, CCEventRing, CCEventConnect, CCEventFail, CCEventRedirect
+from sippy.CCEvents import (CCEventConnect, CCEventDisconnect, CCEventFail,
+                            CCEventPreConnect, CCEventRedirect, CCEventRing)
 
 class UasStateUpdating(UasStateGeneric):
     sname = 'Updating(UAS)'
@@ -35,10 +36,6 @@ class UasStateUpdating(UasStateGeneric):
         self.sip_t = sip_t
         sip_t.cancel_cb = self.cancel
         super().__init__(ua)
-
-    def _recvRequestInvite(self, req, sip_t):
-        req.sendResponse(491, 'Request Pending')
-        return None
 
     def _recvRequestBye(self, req):
         self.ua.sendUasResponse(487, 'Request Terminated')
@@ -58,24 +55,34 @@ class UasStateUpdating(UasStateGeneric):
         return self._disconnectFromRequest(req, also, copy_reason = False)
 
     recv_request_handlers = {
-      'INVITE': _recvRequestInvite,
+      'INVITE': UasStateGeneric._recvRequestInvitePending,
       'BYE': _recvRequestBye,
       'REFER': _recvRequestRefer,
     }
 
-    def _recvEventConnect(self, event, eh):
+    def _recvEventConnect(self, event, eh, next_state):
         cdata = self._getConnectData(event)
         if cdata is None:
             return None
         code, reason, body = cdata
         self.ua.sendUasResponse(code, reason, body, (self.ua.lContact,), \
-          extra_headers = eh)
-        return (self.ua.UaStateConnected,)
+          extra_headers = eh, ack_wait = True)
+        return (next_state,)
+
+    def _recvEventPreConnect(self, event, eh):
+        return self._recvEventConnect(event, eh, self.ua.UasStatePreConnect)
+
+    def _recvEventConnectNoWait(self, event, eh):
+        return self._recvEventConnect(event, eh, self.ua.UasStatePreConnectNoWait)
+
+    def _recvEventRedirect(self, event, eh):
+        super()._recvEventRedirect(event, eh, ack_wait = True)
+        return (self.ua.UasStatePreConnectNoWait,)
 
     def _recvEventFail(self, event, eh):
         self.ua.rSDP = None
-        self._sendFailResponse(event, eh)
-        return (self.ua.UaStateConnected,)
+        self._sendFailResponse(event, eh, ack_wait = True)
+        return (self.ua.UasStatePreConnectNoWait,)
 
     def _recvEventDisconnect(self, event, eh):
         self.ua.sendUasResponse(487, 'Request Terminated', extra_headers = eh)
@@ -87,8 +94,9 @@ class UasStateUpdating(UasStateGeneric):
 
     recv_event_handlers = {
       CCEventRing: UasStateGeneric._recvEventRing,
-      CCEventConnect: _recvEventConnect,
-      CCEventRedirect: UasStateGeneric._recvEventRedirect,
+      CCEventPreConnect: _recvEventPreConnect,
+      CCEventConnect: _recvEventConnectNoWait,
+      CCEventRedirect: _recvEventRedirect,
       CCEventFail: _recvEventFail,
       CCEventDisconnect: _recvEventDisconnect,
     }
