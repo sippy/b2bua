@@ -31,6 +31,12 @@ from sippy.CCEvents import CCEventRing, CCEventFail, CCEventRedirect, CCEventDis
 class UacStateTrying(UacStateProgressing):
     sname = 'Trying(UAC)'
 
+    def _responseMediaDone(self, resp, newstate, event, body, ex = None):
+        if newstate is None:
+            code, reason = resp.getSCode()
+            newstate = (self.ua.UacStateRinging, self.ua.ring_cbs, resp.rtime, self.ua.origin, code)
+        super()._responseMediaDone(resp, newstate, event, body, ex = ex)
+
     def recvResponse(self, resp, tr):
         body = resp.getBody()
         code, reason = resp.getSCode()
@@ -46,13 +52,25 @@ class UacStateTrying(UacStateProgressing):
             scode = (code, reason, body)
             self.ua.equeue.append(CCEventRing(scode, rtime = resp.rtime, origin = self.ua.origin))
             return None
-        if self.ua.no_progress_timer != None:
-            if self.ua.cancelNoProgressTimer():
-                if code < 200 and self.ua.expire_time != None:
-                    self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
+        if self.ua.cancelNoProgressTimer():
+            if code < 200 and self.ua.expire_time != None:
+                self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
         if code < 200:
+            self.ua.updateRouting(resp)
             scode = (code, reason, body)
             if self._recvProvisionalResponse(resp, tr, body, code, scode):
                 return (self.ua.UacStateRinging, self.ua.ring_cbs, resp.rtime, self.ua.origin, code)
             return None
         return super().recvResponse(resp, tr)
+
+    def _recvEventDisconnectFailRedirect(self, event, eh):
+        self.ua.cancelNoProgressTimer()
+        self.ua.cancelNoReplyTimer()
+        return super()._recvEventDisconnectFailRedirect(event, eh)
+
+    recv_event_handlers = UacStateProgressing.recv_event_handlers.copy()
+    recv_event_handlers.update({
+      CCEventFail: _recvEventDisconnectFailRedirect,
+      CCEventRedirect: _recvEventDisconnectFailRedirect,
+      CCEventDisconnect: _recvEventDisconnectFailRedirect,
+    })

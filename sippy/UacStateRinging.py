@@ -31,6 +31,15 @@ from sippy.CCEvents import CCEventInfo
 class UacStateRinging(UacStateProgressing):
     sname = 'Ringing(UAC)'
 
+    def _responseMediaDone(self, resp, newstate, event, body, ex = None):
+        if self.ua is None or self.ua.state != self:
+            return
+        super()._responseMediaDone(resp, newstate, event, body, ex = ex)
+        if newstate is None and ex is None:
+            code, reason = resp.getSCode()
+            for ring_cb in self.ua.ring_cbs:
+                ring_cb(self.ua, resp.rtime, self.ua.origin, code)
+
     def _recvProvisionalResponse(self, resp, tr, body, code, scode):
         rval = super()._recvProvisionalResponse(resp, tr, body, code, scode)
         if rval:

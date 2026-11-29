@@ -222,8 +222,8 @@ class TestSdpCallbackInvoked(TestUacSdpCallbackBase):
 
 
 class TestSdpCallbackAbort(TestUacSdpCallbackBase):
-    """Returning None from the callback still means 'abort the SDP
-    update' (no failure), as before."""
+    """Without a media completion, neither the state transition nor the SDP
+    update is delivered."""
 
     def test_200_trying_abort(self):
         def cb(body, c):
@@ -233,7 +233,7 @@ class TestSdpCallbackAbort(TestUacSdpCallbackBase):
         ua.late_media = False
         ua.on_remote_sdp_change = cb
         ua.recvResponse(make_response(200, 'OK', SDP, to_tag = 'bob1'), ua.tr)
-        self.assertIsInstance(ua.state, UaStateConnected)
+        self.assertIsInstance(ua.state, UacStateTrying)
         self.assertIsNone(ua.rSDP)
         self.assertEqual(fail_events(events), [])
 
@@ -245,7 +245,7 @@ class TestSdpCallbackAbort(TestUacSdpCallbackBase):
         ua.late_media = False
         ua.on_remote_sdp_change = cb
         ua.recvResponse(make_response(180, 'Ringing', SDP), ua.tr)
-        self.assertIsInstance(ua.state, UacStateRinging)
+        self.assertIsInstance(ua.state, UacStateTrying)
         self.assertEqual(fail_events(events), [])
 
 

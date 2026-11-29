@@ -451,13 +451,14 @@ class SipTransactionManager(object):
         return t
 
     def cancelTransaction(self, t, extra_headers = None):
-        # If we got at least one provisional reply then (state == RINGING)
-        # then start CANCEL transaction, otherwise deffer it
-        if t.state != RINGING:
+        if t.state not in (TRYING, RINGING) or t.cancelPending:
+            return
+        if extra_headers is not None:
+            t.cancel.appendHeaders(extra_headers)
+        # Before the first provisional response, prepare the CANCEL but defer sending it.
+        if t.state == TRYING:
             t.cancelPending = True
         else:
-            if extra_headers is not None:
-                t.cancel.appendHeaders(extra_headers)
             self.newTransaction(t.cancel, userv = t.userv)
 
     def incomingResponse(self, msg, t, checksum):

@@ -27,6 +27,8 @@
 from secrets import token_hex
 
 from sippy.SipHeader import SipHeader
+from sippy.SipAddress import SipAddress
+from sippy.SipRoute import SipRoute
 from sippy.UasStateIdle import UasStateIdle
 from sippy.UacStateIdle import UacStateIdle
 from sippy.SipRequest import SipRequest
@@ -529,6 +531,28 @@ class UA(object):
         if self.state.connected:
             self.cancelCreditTimer()
             self.startCreditTimer(rtime)
+
+    def updateRouting(self, resp, *, update_rtarget = True, reverse_routes = True):
+        if update_rtarget and resp.countHFs('contact') > 0:
+            self.rTarget = resp.getHFBody('contact').getUrl().getCopy()
+        self.routes = [x.getCopy() for x in resp.getHFBodys('record-route')]
+        if reverse_routes:
+            self.routes.reverse()
+        if len(self.routes) > 0:
+            if not self.routes[0].getUrl().lr:
+                self.routes.append(SipRoute(address = SipAddress(url = self.rTarget)))
+                self.rTarget = self.routes.pop(0).getUrl()
+                self.rAddr = self.rTarget.getTAddr()
+            elif self.outbound_proxy != None:
+                self.routes.append(SipRoute(address = SipAddress(url = self.rTarget)))
+                self.rTarget = self.routes[0].getUrl().getCopy()
+                self.rTarget.lr = False
+                self.rTarget.other = tuple()
+                self.rTarget.headers = tuple()
+            else:
+                self.rAddr = self.routes[0].getTAddr()
+        else:
+            self.rAddr = self.rTarget.getTAddr()
 
     def cleanup(self):
         pass

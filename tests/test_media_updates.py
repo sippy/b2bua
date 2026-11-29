@@ -439,6 +439,67 @@ class TestUacUpdateEvent(unittest.TestCase):
         self.assertEqual(tm.new_tx, [])
 
 
+class TestUacCancel(unittest.TestCase):
+    def test_trying_stops_setup_timers_even_after_final_response(self):
+        from unittest.mock import Mock
+        from sippy.CCEvents import CCEventRedirect
+
+        for event_type in (CCEventDisconnect, CCEventFail, CCEventRedirect):
+            for tr_done in (False, True):
+                with self.subTest(event=event_type.name, tr_done=tr_done):
+                    ua, tm, _ = make_ua()
+                    ua.state = UacStateTrying(ua)
+                    ua.state._tr_done = tr_done
+                    timers = (Mock(), Mock(), Mock())
+                    ua.no_reply_timer, ua.no_progress_timer, ua.expire_timer = timers
+                    transition = ua.state.recvEvent(event_type())
+                    self.assertIs(transition[0], ua.UacStateCancelling)
+                    self.assertEqual(tm.cancelled, [] if tr_done else [ua.tr])
+                    for timer in timers:
+                        timer.cancel.assert_called_once_with()
+                    self.assertEqual((ua.no_reply_timer, ua.no_progress_timer, ua.expire_timer),
+                                     (None, None, None))
+
+    def test_cancel_headers_before_and_after_first_response(self):
+        from unittest.mock import Mock, patch
+        from sippy.SipHeader import SipHeader
+        from sippy.SipTransactionManager import SipTransactionManager
+
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred), patch('sippy.SipTransactionManager.Timeout'):
+                ua, _, _ = make_ua()
+                tm = object.__new__(SipTransactionManager)
+                tm.tclient, tm.l1rcache = {}, {}
+                tm.transmitData = Mock()
+                server = Mock()
+                server.getSIPaddr.return_value = (('127.0.0.1', 5060), 'udp')
+                ua.rAddr = ua.rTarget.getTAddr()
+                ua.global_config['_sip_tm'] = tm
+                invite = ua.genRequest('INVITE')
+                ua.tr = tm.newTransaction(invite, userv = server)
+                tm.transmitData.reset_mock()
+                ringing = invite.genResponse(180, 'Ringing')
+                if not deferred:
+                    tm.incomingResponse(ringing, ua.tr, '180')
+                ua.state = UacStateTrying(ua) if deferred else UacStateRinging(ua)
+                timer = ua.expire_timer = Mock()
+                event = CCEventDisconnect()
+                event.extra_headers = (SipHeader('X-Test: cancel'),)
+                event.reason_rfc3326 = SipReason(protocol = 'SIP', cause = 487)
+                with patch.object(event, 'getExtraHeaders', wraps=event.getExtraHeaders) as headers:
+                    ua.state.recvEvent(event)
+                    headers.assert_called_once_with()
+                timer.cancel.assert_called_once_with()
+                if deferred:
+                    tm.transmitData.assert_not_called()
+                    tm.incomingResponse(ringing, ua.tr, '180')
+                self.assertEqual(tm.transmitData.call_count, 1)
+                cancel = SipRequest(tm.transmitData.call_args.args[1])
+                self.assertEqual(cancel.getMethod(), 'CANCEL')
+                self.assertEqual([h.cause for h in cancel.getHFBodys('reason')], [487])
+                self.assertEqual([str(h) for h in cancel.getHFBodys('x-test')], ['cancel'])
+
+
 class TestCancelRobustness(unittest.TestCase):
     """A cancel() callback bound to an INVITE transaction can fire after
     the UA moved on; it must be a no-op in that case."""
@@ -537,12 +598,128 @@ class TestLateMediaAck(unittest.TestCase):
         event = CCEventPreConnect((200, 'OK', None), rtime = resp.rtime,
                                   origin = ua.origin)
         # Simulate the delayed media callback failing after the 200.
-        state._responseMediaDone(resp, event, None, ex = ValueError('boom'))
+        state._responseMediaDone(resp, (ua.UaStateConnected,), event, None, ex = ValueError('boom'))
         # The ACK went out before the BYE.
         self.assertEqual(tm.acks, [tr])
         self.assertIsNone(ua.pending_tr)
         self.assertEqual([r.getMethod() for r in tm.new_tx], ['BYE'])
         self.assertIsInstance(ua.state, UaStateFailed)
+
+
+class TestDialogRouting(unittest.TestCase):
+    def test_record_route_order_and_target(self):
+        from sippy.SipHeader import SipHeader
+
+        ua, _, _ = make_ua()
+        resp = make_response(183, 'Session Progress', to_tag='bob1')
+        for host in ('first.example', 'last.example'):
+            resp.appendHeader(SipHeader('Record-Route: <sip:%s;lr>' % host))
+
+        # UAS keeps the request Contact and the order in the received INVITE.
+        target = ua.rTarget
+        ua.updateRouting(resp, update_rtarget=False, reverse_routes=False)
+        self.assertIs(ua.rTarget, target)
+        self.assertEqual([r.getUrl().host for r in ua.routes], ['first.example', 'last.example'])
+        self.assertEqual(ua.rAddr, ua.routes[0].getTAddr())
+
+        # UAC installs Contact and the reversed route set on the first 1xx > 100.
+        ua.state = UacStateTrying(ua)
+        ua.recvResponse(resp, ua.tr)
+        self.assertIsNot(ua.rTarget, target)
+        self.assertEqual(str(ua.rTarget), str(resp.getHFBody('contact').getUrl()))
+        self.assertEqual([r.getUrl().host for r in ua.routes], ['last.example', 'first.example'])
+        self.assertEqual(ua.rAddr, ua.routes[0].getTAddr())
+
+
+class TestDeferredCallbackFailures(unittest.TestCase):
+    def test_deferred_provisional_ring_notification(self):
+        for initial in (UacStateTrying, UacStateRinging):
+            with self.subTest(initial=initial):
+                rings, completions = [], []
+                ua, tm, events = make_ua(ring_cbs=(lambda u, t, o, c: rings.append((u.state, c)),))
+                state = ua.state = initial(ua)
+                ua.on_remote_sdp_change = lambda body, done: completions.append(done)
+                resp = make_response(183, 'Session Progress', SDP)
+                ua.recvResponse(resp, ua.tr)
+                self.assertIs(ua.state, state)
+                self.assertEqual(rings, [])
+                self.assertEqual(events, [])
+                done, = completions
+                done(resp.getBody())
+                self.assertIsInstance(ua.state, UacStateRinging)
+                self.assertEqual(rings, [(ua.state, 183)])
+                self.assertEqual([type(e) for e in events], [CCEventRing])
+
+    def test_200_deferred_success(self):
+        deferred = []
+        def cb(body, c):
+            deferred.append(c)
+            return None
+        ua, tm, events = make_ua()
+        ua.state = UacStateRinging(ua)
+        ua.late_media = False
+        ua.on_remote_sdp_change = cb
+        ua.recvResponse(make_response(200, 'OK', SDP, to_tag = 'bob1'), ua.tr)
+        self.assertIsInstance(ua.state, UacStateRinging)
+        self.assertEqual(fail_events(events), [])
+        newbody = MsgBody(SDP.replace('127.0.0.1', '10.0.0.1'),
+                          _ct('application/sdp'))
+        newbody.parse()
+        deferred[0](newbody, None)
+        self.assertIsInstance(ua.state, UaStateConnected)
+        self.assertEqual(ua.rSDP.content.sections[0].c_header.addr, '10.0.0.1')
+        self.assertTrue(any(isinstance(e, CCEventConnect) for e in events))
+        self.assertEqual(fail_events(events), [])
+
+    def test_200_deferred_failure(self):
+        deferred = []
+        def cb(body, c):
+            deferred.append(c)
+            return None
+        ua, tm, events = make_ua()
+        ua.state = UacStateRinging(ua)
+        ua.late_media = False
+        ua.on_remote_sdp_change = cb
+        ua.recvResponse(make_response(200, 'OK', SDP, to_tag = 'bob1'), ua.tr)
+        self.assertIsInstance(ua.state, UacStateRinging)
+        deferred[0](None, ex = ValueError('boom'))
+        self.assertIsInstance(ua.state, UaStateFailed)
+        self.assertEqual(len(fail_events(events)), 1)
+        self.assertEqual(fail_events(events)[0].getData()[0], 502)
+        self.assertEqual([r.getMethod() for r in tm.new_tx], ['BYE'])
+
+    def test_180_deferred_failure(self):
+        deferred = []
+        def cb(body, c):
+            deferred.append(c)
+            return None
+        ua, tm, events = make_ua()
+        ua.state = UacStateTrying(ua)
+        ua.late_media = False
+        ua.on_remote_sdp_change = cb
+        ua.recvResponse(make_response(180, 'Ringing', SDP), ua.tr)
+        self.assertIsInstance(ua.state, UacStateTrying)
+        deferred[0](None, ex = ValueError('boom'))
+        self.assertIsInstance(ua.state, UaStateFailed)
+        self.assertEqual(len(fail_events(events)), 1)
+        self.assertEqual(tm.cancelled, [ua.tr])
+
+    def test_200_stale_callback_is_noop(self):
+        deferred = []
+        def cb(body, c):
+            deferred.append(c)
+            return None
+        ua, tm, events = make_ua()
+        ua.state = UacStateRinging(ua)
+        ua.late_media = False
+        ua.on_remote_sdp_change = cb
+        ua.recvResponse(make_response(200, 'OK', SDP, to_tag = 'bob1'), ua.tr)
+        # The dialog is gone before the delayed update completes.
+        ua.changeState((UaStateDisconnected,))
+        deferred[0](None, ex = ValueError('boom'))
+        self.assertIsInstance(ua.state, UaStateDisconnected)
+        self.assertEqual(fail_events(events), [])
+        self.assertEqual(tm.new_tx, [])
 
 
 class TestDeferredInviteMedia(unittest.TestCase):
