@@ -88,11 +88,9 @@ class UacStateIdle(UaStateGeneric):
             self.ua.newUacTransaction(req, req_extra_headers = extra_headers)
             self.ua.auth = None
             if self.ua.expire_time != None:
-                self.ua.expire_mtime = event.rtime.getOffsetCopy(self.ua.expire_time)
-            if self.ua.no_progress_time != None:
-                self.ua.no_progress_mtime = event.rtime.getOffsetCopy(self.ua.no_progress_time)
-                if self.ua.expire_time != None and self.ua.no_progress_time >= self.ua.expire_time:
-                    self.ua.no_progress_time = None
+                self.ua._ex_mtime = event.rtime.getOffsetCopy(self.ua.expire_time)
+            if self.ua.no_progress_time is not None and (self.ua.expire_time is None or self.ua.no_progress_time < self.ua.expire_time):
+                self.ua._np_mtime = event.rtime.getOffsetCopy(self.ua.no_progress_time)
             if self.ua.no_reply_time != None:
                 if self.ua.no_reply_time < 32:
                     no_reply_mtime = event.rtime.getOffsetCopy(self.ua.no_reply_time)
@@ -104,10 +102,10 @@ class UacStateIdle(UaStateGeneric):
                         self.ua.no_reply_time = None
             if self.ua.no_reply_time != None:
                 self.ua.no_reply_timer = TimeoutAbsMono(self.ua.no_reply_expires, no_reply_mtime)
-            elif self.ua.no_progress_time != None:
-                self.ua.no_progress_timer = TimeoutAbsMono(self.ua.no_progress_expires, self.ua.no_progress_mtime)
-            elif self.ua.expire_time != None:
-                self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
+            elif self.ua._np_mtime is not None:
+                self.ua.no_progress_timer = TimeoutAbsMono(self.ua.no_progress_expires, self.ua._np_mtime)
+            elif self.ua._ex_mtime is not None:
+                self.ua.startExpireTimer(event.rtime)
             return (self.ua.UacStateTrying,)
         if isinstance(event, CCEventFail) or isinstance(event, CCEventRedirect) or isinstance(event, CCEventDisconnect):
             self.ua.setDisconnectTs(event.rtime)

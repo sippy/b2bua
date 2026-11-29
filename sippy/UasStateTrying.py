@@ -27,7 +27,6 @@
 from sippy.UasStateProgressing import UasStateProgressing
 from sippy.CCEvents import CCEventRing, CCEventConnect, CCEventFail, CCEventRedirect, \
   CCEventDisconnect, CCEventPreConnect
-from sippy.Time.Timeout import TimeoutAbsMono
 
 class UasStateTrying(UasStateProgressing):
     sname = 'Trying(UAS)'
@@ -46,8 +45,8 @@ class UasStateTrying(UasStateProgressing):
         if code is None:
             return None
         if self.ua.cancelNoProgressTimer():
-            if self.ua.expire_time is not None:
-                self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
+            if self.ua._ex_mtime is not None:
+                self.ua.startExpireTimer(event.rtime)
         if self.ua.p1xx_ts is None:
             self.ua.p1xx_ts = event.rtime
         return (self.ua.UasStateRinging, self.ua.ring_cbs, event.rtime, event.origin, code)

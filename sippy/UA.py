@@ -84,8 +84,11 @@ class UA(object):
     useRefer = True
     expire_time = None
     expire_timer = None
+    expire_starts_on_setup = True
+    _ex_mtime = None
     no_progress_time = None
     no_progress_timer = None
+    _np_mtime = None
     no_reply_time = None
     no_reply_timer = None
     on_local_sdp_change = None
@@ -556,6 +559,11 @@ class UA(object):
 
     def cleanup(self):
         pass
+
+    def startExpireTimer(self, rtime):
+        """Arm expiry from setup, or from the triggering event when configured."""
+        deadline = self._ex_mtime if self.expire_starts_on_setup else rtime.getOffsetCopy(self.expire_time)
+        self.expire_timer = TimeoutAbsMono(self.expires, deadline)
 
     def onReinvite(self, req, event_update):
         pass

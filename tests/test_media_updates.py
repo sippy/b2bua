@@ -439,6 +439,94 @@ class TestUacUpdateEvent(unittest.TestCase):
         self.assertEqual(tm.new_tx, [])
 
 
+class TestExpireTimer(unittest.TestCase):
+    def test_deadlines_on_both_legs(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        for from_setup in (True, False):
+            for deferred in (False, True):
+                with self.subTest(from_setup=from_setup, deferred=deferred):
+                    tm = FakeTM()
+                    uac, uas = (UA({'_sip_tm': tm}, nh_address=('127.0.0.1', 5060),
+                                   expire_time=60, no_progress_time=20 if deferred else None)
+                                for _ in range(2))
+                    if not from_setup:
+                        uac.expire_starts_on_setup = uas.expire_starts_on_setup = False
+                    setup = MonoTime()
+                    ring = setup.getOffsetCopy(8)
+                    with patch('sippy.UA.TimeoutAbsMono') as timer:
+                        uac.recvEvent(CCEventTry((None, 'alice', 'bob', None, None, None), rtime=setup))
+                        invite, = tm.new_tx
+                        invite.rtime = setup
+                        uas.recvRequest(invite, SimpleNamespace(noack_cb=None))
+                        if deferred:
+                            timer.assert_not_called()
+                            uas.recvEvent(CCEventRing((180, 'Ringing', None), rtime=ring))
+                            resp = tm.responses[-1]
+                            resp.rtime = ring
+                            uac.recvResponse(resp, uac.tr)
+                        deadline = (ring if deferred and not from_setup else setup).getOffsetCopy(60)
+                        self.assertCountEqual([c.args for c in timer.call_args_list],
+                                              [(uac.expires, deadline), (uas.expires, deadline)])
+
+    def test_ringing_starts_expiry_once_when_both_timers_are_active(self):
+        from unittest.mock import Mock, patch
+
+        tm = FakeTM()
+        ua = UA({'_sip_tm': tm}, nh_address=('127.0.0.1', 5060), expire_time=60)
+        ua.no_reply_time = 10
+        event = CCEventTry((None, 'alice', 'bob', None, None, None))
+        with patch('sippy.UacStateIdle.TimeoutAbsMono') as no_reply, patch('sippy.UA.TimeoutAbsMono') as expiry:
+            ua.recvEvent(event)
+            no_progress = ua.no_progress_timer = Mock(spec_set=['cancel'])
+            resp = tm.new_tx[0].genResponse(180, 'Ringing')
+            resp.rtime = event.rtime.getOffsetCopy(3)
+            ua.recvResponse(resp, ua.tr)
+            no_reply.return_value.cancel.assert_called_once_with()
+            no_progress.cancel.assert_called_once_with()
+            expiry.assert_called_once_with(ua.expires, event.rtime.getOffsetCopy(60))
+
+    def test_trying_prefers_eligible_no_progress_deadline(self):
+        from unittest.mock import patch
+
+        for delay in (20, 60):
+            with self.subTest(delay=delay):
+                tm = FakeTM()
+                ua = UA({'_sip_tm': tm}, nh_address=('127.0.0.1', 5060),
+                        expire_time=60, no_progress_time=delay)
+                ua.no_reply_time = 10
+                event = CCEventTry((None, 'alice', 'bob', None, None, None))
+                with patch('sippy.UacStateTrying.TimeoutAbsMono') as progress, patch('sippy.UA.TimeoutAbsMono') as expiry:
+                    ua.recvEvent(event)
+                    resp = tm.new_tx[0].genResponse(100, 'Trying')
+                    resp.rtime = event.rtime.getOffsetCopy(3)
+                    ua.recvResponse(resp, ua.tr)
+                    ua.recvResponse(resp, ua.tr)
+                    if delay < 60:
+                        progress.assert_called_once_with(ua.no_progress_expires, event.rtime.getOffsetCopy(delay))
+                        expiry.assert_not_called()
+                    else:
+                        progress.assert_not_called()
+                        expiry.assert_called_once_with(ua.expires, event.rtime.getOffsetCopy(60))
+
+    def test_uac_no_reply_handoff_uses_response_time(self):
+        from unittest.mock import patch
+
+        tm = FakeTM()
+        ua = UA({'_sip_tm': tm}, nh_address=('127.0.0.1', 5060), expire_time=60)
+        ua.expire_starts_on_setup = False
+        ua.no_reply_time = 10
+        event = CCEventTry((None, 'alice', 'bob', None, None, None))
+        with patch('sippy.UA.TimeoutAbsMono') as timer:
+            ua.recvEvent(event)
+            timer.assert_not_called()
+            resp = tm.new_tx[0].genResponse(100, 'Trying')
+            resp.rtime = event.rtime.getOffsetCopy(3)
+            ua.recvResponse(resp, ua.tr)
+            timer.assert_called_once_with(ua.expires, resp.rtime.getOffsetCopy(60))
+
+
 class TestUacCancel(unittest.TestCase):
     def test_trying_stops_setup_timers_even_after_final_response(self):
         from unittest.mock import Mock

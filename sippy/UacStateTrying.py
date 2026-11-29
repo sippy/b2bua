@@ -41,11 +41,13 @@ class UacStateTrying(UacStateProgressing):
         body = resp.getBody()
         code, reason = resp.getSCode()
         self.ua.last_scode = code
+        et_started = False
         if self.ua.cancelNoReplyTimer():
-            if code == 100 and self.ua.no_progress_time != None:
-                self.ua.no_progress_timer = TimeoutAbsMono(self.ua.no_progress_expires, self.ua.no_progress_mtime)
-            elif code < 200 and self.ua.expire_time != None:
-                self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
+            if code == 100 and self.ua._np_mtime is not None:
+                self.ua.no_progress_timer = TimeoutAbsMono(self.ua.no_progress_expires, self.ua._np_mtime)
+            elif code < 200 and self.ua._ex_mtime is not None:
+                self.ua.startExpireTimer(resp.rtime)
+                et_started = True
         if code == 100:
             if self.ua.p100_ts == None:
                 self.ua.p100_ts = resp.rtime
@@ -53,8 +55,9 @@ class UacStateTrying(UacStateProgressing):
             self.ua.equeue.append(CCEventRing(scode, rtime = resp.rtime, origin = self.ua.origin))
             return None
         if self.ua.cancelNoProgressTimer():
-            if code < 200 and self.ua.expire_time != None:
-                self.ua.expire_timer = TimeoutAbsMono(self.ua.expires, self.ua.expire_mtime)
+            if code < 200 and self.ua._ex_mtime is not None and not et_started:
+                self.ua.startExpireTimer(resp.rtime)
+                et_started = True
         if code < 200:
             self.ua.updateRouting(resp)
             scode = (code, reason, body)
