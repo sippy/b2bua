@@ -1,10 +1,15 @@
-# SIP25519 key CLI — proposed v1
+# SIP25519 key CLI — v1
 
-**Status: specification only.** The `sip25519-key` commands below are not implemented. See [SIP25519 operations](sip25519-operations.md) for the current file formats and rotation procedure.
+**Status: shipped.** The `sip25519-key` commands below are implemented as a
+Sippy console script (`sip25519-key = sippy.Security.Sip25519.cli:main`,
+`setup.py`). The private-key file load/decode is a single shared path
+(`sippy.Security.Sip25519.keyfile`) used by both the CLI and the runtime
+(`clientkey` / `serverkey` loading); see [SIP25519 operations](sip25519-operations.md)
+for the file formats and rotation procedure.
 
 ## Ownership decision: ship with Sippy/B2BUA
 
-Install `sip25519-key` as a Sippy console script. It is an offline provisioning tool: it does not start B2BUA, need a running daemon, or connect to the management socket. Sippy owns the SIP25519 algorithm registry, keyfile and pin formats, identity rules, and reload workflow. `py-eddsa` remains the cryptographic dependency, with no Sippy dependency or knowledge of SIP. A generic key-generation API in `py-eddsa` could be useful to other consumers later, but neither that API nor a second CLI is required for this tool.
+`sip25519-key` ships as a Sippy console script. It is an offline provisioning tool: it does not start B2BUA, need a running daemon, or connect to the management socket. Sippy owns the SIP25519 algorithm registry, keyfile and pin formats, identity rules, and reload workflow. `py-eddsa` remains the cryptographic dependency, with no Sippy dependency or knowledge of SIP. A generic key-generation API in `py-eddsa` could be useful to other consumers later, but neither that API nor a second CLI is required for this tool.
 
 ## Command interface
 
@@ -35,7 +40,7 @@ Keep existing 32-byte raw files readable without migration. The CLI requires `--
 
 ## File handling and failure behavior
 
-- Generate with mode `0600` or stricter from the first write. Publish the destination only after writing the complete key; never overwrite an existing path or follow a destination symlink. Clean up private staging files on failure. Use an operator-controlled directory.
+- Generate with mode `0600` or stricter from the first write. Publish the destination only after writing the complete key (unique private staging file in the same operator-controlled directory, published by an atomic no-clobber hard link — `link(2)` needs the same filesystem, which always holds since staging sits in the destination's own directory); never overwrite an existing path or follow a destination symlink, and a racing path published before ours always wins and is preserved. Clean up the private staging file on failure. Use an operator-controlled directory.
 - Read only regular private files with the same permission and format requirements as the runtime loader. Check the opened file, not just the path. No private input via argv or stdin; no private output via stdout, logs, or diagnostics.
 - Public-output commands print exactly one newline-terminated line on success. Exit `0` on success, `2` for usage errors, and `1` for validation or I/O failures. Errors go to stderr without including key material; failures must not emit a usable-looking partial record.
 - Do not edit trust files, pin files, or configuration in place. Do not revoke keys or reload the daemon. Operators stage and review the generated lines, then use the existing dual-key/dual-pin rotation and reload procedure.

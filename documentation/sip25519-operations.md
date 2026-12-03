@@ -10,8 +10,17 @@ the management CLI, SIGHUP restored to disconnect-all); the M6 gate
 
 ## 1. Key generation
 
-The [proposed `sip25519-key` CLI](sip25519-key-cli.md) is not yet implemented.
-The instructions below describe the current manual workflow.
+Use the shipped `sip25519-key` CLI
+([specification](sip25519-key-cli.md)) — an offline provisioning tool, no
+daemon needed:
+
+```sh
+sip25519-key generate --type x25519 --out client-key      # X25519-*
+sip25519-key generate --type ristretto255 --out server-key  # R25519-SCHNORR-SHA256
+sip25519-key public --private server-key                  # canonical b64url line
+```
+
+Manual fallback (equivalent raw material, legacy raw file form):
 
 - **X25519 secrets (clientkey / serverkey for X25519-* algorithms):**
   exactly 32 random octets, e.g.
@@ -38,9 +47,23 @@ The instructions below describe the current manual workflow.
   sip25519 token; `identity` an identity token.  A keyid bound to two
   DIFFERENT identities in one file is rejected on load (M6).  The file
   is public — world-readable is acceptable (public keys only).
-- **serverkey / clientkey** (private): exactly 32 raw octets; the file
-  MUST be 0600 or stricter (loader rejects world/group-readable files;
-  error is secret-free: path + reason only).
+- **serverkey / clientkey** (private; loaded through the shared
+  `sippy.Security.Sip25519.keyfile` path by BOTH the runtime and the
+  `sip25519-key` CLI): the file MUST be a regular file with permissions
+  0600 or stricter (loader rejects world/group-readable files; the check
+  is on the opened file, not just the path; input is bounded); errors
+  are secret-free (path + reason only).  Two forms are accepted:
+  - **legacy raw:** exactly 32 raw octets (no type metadata — the
+    runtime takes the expected key form from the configured algorithms;
+    the CLI requires an explicit `--type` for raw input).  No migration
+    required.
+  - **typed v1 Sippy envelope** (what `sip25519-key generate` writes;
+    exact grammar in [sip25519-key-cli.md](sip25519-key-cli.md)): labeled
+    v1 envelope with one canonical standard-base64 body line.  Not
+    PKCS#8, not OpenSSL, not encrypted.  The runtime rejects an armored
+    file whose key type does not match the configured algorithms (for
+    clientkey AND serverkey); a file beginning with `-----BEGIN ` is
+    never retried as raw if envelope parsing fails.
 - **Peer-pin file** (`peerkeyfile=`, UAC): one pin per line
   `peer=<realm-or-host> keyid=<sha256 hex> algo=<token> pubkey=<b64url>`
   — the pinned SERVER public key(s) per peer.  Dual-key windows hold
