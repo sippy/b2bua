@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from sippy.UA import UA
 from sippy.SipResponse import SipResponse
@@ -55,6 +56,7 @@ class FakeTM(object):
     def __init__(self):
         self.cancelled = []    # (tr, extra_headers)
         self.new_tx = []       # SipRequest
+        self.acks = []
         self.responses = []    # sent SipResponse (UAS side)
         self.consumers = []
 
@@ -68,6 +70,9 @@ class FakeTM(object):
     def newTransaction(self, req, laddress = None, compact = False, **kwa):
         self.new_tx.append(req)
         return FakeTr()
+
+    def sendACK(self, tr):
+        self.acks.append(tr)
 
     def sendResponse(self, resp, ack_cb = None, lossemul = None, **kwa):
         self.responses.append(resp)
@@ -219,6 +224,101 @@ class TestSdpCallbackInvoked(TestUacSdpCallbackBase):
         self.assertEqual(len(calls), 1)
         self.assertIsInstance(ua.state, UaStateConnected)
         self.assertIsNotNone(ua.rSDP)
+
+
+class TestSdpCallbackFailure(TestUacSdpCallbackBase):
+    def setUp(self):
+        super().setUp()
+        self.media_errors = []
+        self.enterContext(patch.object(UA, 'UacStateTrying', self.observe(UacStateTrying)))
+        self.enterContext(patch.object(UA, 'UacStateRinging', self.observe(UacStateRinging)))
+
+    def observe(self, state_cls):
+        errors = self.media_errors
+
+        class ObservedState(state_cls):
+            def _responseMediaDone(self, resp, newstate, event, body, ex = None):
+                if ex is not None:
+                    errors.append(ex)
+                return super()._responseMediaDone(resp, newstate, event, body, ex = ex)
+
+        return ObservedState
+
+    def test_callback_raises(self):
+        for state in ('UacStateTrying', 'UacStateRinging'):
+            for code, reason in ((180, 'Ringing'), (200, 'OK')):
+                for error in (ValueError('boom'), SdpParseError('malformed sdp')):
+                    with self.subTest(state=state, code=code, error=type(error).__name__):
+                        self.media_errors.clear()
+                        self.check_callback_failure(state, code, reason, error)
+
+    def check_callback_failure(self, state, code, reason, error):
+        def cb(body, complete):
+            raise error
+
+        fail_codes = []
+        ua, tm, events = make_ua(
+            fail_cbs = (lambda u, r, o, c: fail_codes.append(c),))
+        ua.state = getattr(ua, state)(ua)
+        ua.late_media = False
+        ua.on_remote_sdp_change = cb
+        ua.recvResponse(make_response(code, reason, SDP, to_tag = 'bob1'), ua.tr)
+        self.assertIsInstance(ua.state, UaStateFailed)
+        self.assertEqual(tm.cancelled, [(ua.tr, None)] if code < 200 else [])
+        self.assertEqual([r.getMethod() for r in tm.new_tx], ['BYE'] if code == 200 else [])
+        failure, = fail_events(events)
+        status = 488 if isinstance(error, SdpParseError) else 502
+        self.assertEqual(failure.getData()[0], status)
+        self.assertEqual(fail_codes, [status])
+        if status == 488:
+            self.assertEqual(failure.reason_rfc3326.cause, 488)
+        else:
+            self.assertIsNone(failure.reason_rfc3326)
+        observed, = self.media_errors
+        self.assertIs(observed, error)
+
+    def test_deferred_late_offer_failure(self):
+        completions = []
+        ua, tm, events = make_ua()
+        ua.state = ua.UacStateTrying(ua)
+        ua.late_media = True
+        ua.on_remote_sdp_change = lambda body, complete: completions.append(complete)
+        ua.recvResponse(make_response(200, 'OK', SDP, to_tag = 'bob1'), ua.tr)
+        self.assertIs(ua.pending_tr, ua.tr)
+        self.assertEqual(events, [])
+        self.assertEqual(tm.acks, [])
+        self.assertEqual(tm.new_tx, [])
+
+        error = ValueError('bad media')
+        complete, = completions
+        complete(None, ex = error)
+        self.assertIsInstance(ua.state, UaStateFailed)
+        self.assertEqual(tm.acks, [ua.tr])
+        self.assertIsNone(ua.pending_tr)
+        self.assertEqual([r.getMethod() for r in tm.new_tx], ['BYE'])
+        failure, = fail_events(events)
+        observed, = self.media_errors
+        self.assertIs(observed, error)
+        self.assertEqual(failure.getData()[0], 502)
+
+        # A repeated completion must not tear down the dialog again.
+        complete(None, ex = error)
+        self.assertEqual(tm.acks, [ua.tr])
+        self.assertEqual([r.getMethod() for r in tm.new_tx], ['BYE'])
+        self.assertEqual(fail_events(events), [failure])
+
+    def test_deferred_success_preserves_trying_to_ringing(self):
+        completions = []
+        ua, tm, events = make_ua()
+        ua.state = ua.UacStateTrying(ua)
+        ua.on_remote_sdp_change = lambda body, complete: completions.append((body, complete))
+        ua.recvResponse(make_response(180, 'Ringing', SDP, to_tag = 'bob1'), ua.tr)
+        self.assertIsInstance(ua.state, ua.UacStateTrying)
+        body, complete = completions.pop()
+        complete(body)
+        self.assertIsInstance(ua.state, ua.UacStateRinging)
+        event, = events
+        self.assertIsInstance(event, CCEventRing)
 
 
 class TestSdpCallbackAbort(TestUacSdpCallbackBase):
