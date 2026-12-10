@@ -159,6 +159,7 @@ class UaStateConnected(UaStateGeneric):
             return None
         self.ua.cancelExpireTimer()
         code, reason, body = event.getData()
+        event.on_media_failure = partial(self._lateMediaFailure, event)
         if self.procLocalSdpUpdate(event, body):
             return None
         self.ua.cancelCreditTimer() # prevent timer leak on body-less re-INVITE

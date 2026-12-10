@@ -216,6 +216,24 @@ class TestUasPreConnect(unittest.TestCase):
         self.tm.newTransaction.assert_called_once()
         self.assertEqual(self.tm.newTransaction.call_args.args[0].getMethod(), 'BYE')
 
+    def test_deferred_ack_media_failure_disconnects_once(self):
+        self.invite(1)
+        ack_cb = self.final_response(CCEventPreConnect((200, 'OK', sdp(4000))),
+                                     UasStatePreConnect)
+        callbacks = []
+        self.ua.on_remote_sdp_change = lambda body, done: callbacks.append(done)
+        self.events.clear()
+        ack_cb(self.request('ACK', 1, sdp(4002)))
+        self.assertIsInstance(self.ua.state, UaStateConnected)
+        done, = callbacks
+        done(None, ex=ValueError('invalid ACK media'))
+        done(sdp(4004))
+        self.assertIsInstance(self.ua.state, self.ua.UaStateDisconnected)
+        self.assertEqual([type(e) for e in self.events], [CCEventFail])
+        self.assertEqual(self.events[0].getData()[0], 502)
+        self.tm.newTransaction.assert_called_once()
+        self.assertEqual(self.tm.newTransaction.call_args.args[0].getMethod(), 'BYE')
+
     def reinvite(self, body):
         self.invite(1, sdp(4000))
         ack_cb = self.final_response(CCEventConnect((200, 'OK', sdp(4002))),

@@ -7,6 +7,8 @@
 # penalties, and will be prosecuted under the maximum extent possible under
 # law.
 
+from functools import partial
+
 from sippy.UaStateGeneric import UaStateGeneric
 from sippy.CCEvents import (CCEventConnect, CCEventDisconnect, CCEventFail,
                             CCEventInfo, CCEventRedirect, CCEventUpdate)
@@ -19,6 +21,15 @@ class UasStatePreConnect(UaStateGeneric):
         super().__init__(ua)
         self.ua.branch = None
         self.pending_ev_update = None
+        self._ack_connected_state = None
+
+    def _ackMediaDone(self, event, body, ex = None):
+        if self.ua is None or self.ua.state is None or self.ua.state not in (self, self._ack_connected_state):
+            return
+        if ex is not None:
+            self.ua.state._lateMediaFailure(event, body, ex)
+            return
+        self.ua.delayed_remote_sdp_update(event, body)
 
     def confirm_ack(self, req):
         body = req.getBody()
@@ -30,7 +41,8 @@ class UasStatePreConnect(UaStateGeneric):
         self.ua.connect_ts = req.rtime
         for callback in self.ua.conn_cbs:
             callback(self.ua, req.rtime, self.ua.origin)
-        if self.procRemoteSdpUpdate(event, body, req):
+        cb = partial(self._ackMediaDone, event)
+        if self.procRemoteSdpUpdate(event, body, req, callback = cb):
             return None
         return event
 
@@ -50,6 +62,7 @@ class UasStatePreConnect(UaStateGeneric):
         if self.ua.state is not self:
             return
         self.ua.changeState((self.ua.UaStateConnected,))
+        self._ack_connected_state = self.ua.state
         if event is not None:
             self.ua.emitEvent(event)
         if self.pending_ev_update is not None:

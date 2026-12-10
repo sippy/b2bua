@@ -462,8 +462,8 @@ class UA(object):
             handler = event.on_media_failure
             if handler is None:
                 raise ex
-            handler(remote_sdp_body, ex)
             event.on_media_failure = None
+            handler(remote_sdp_body, ex)
             return
         self.rSDP = remote_sdp_body.getCopy()
         self.equeue.append(event)
@@ -474,8 +474,8 @@ class UA(object):
             handler = event.on_media_failure
             if handler is None:
                 raise ex
-            handler(local_sdp_body, ex)
             event.on_media_failure = None
+            handler(local_sdp_body, ex)
             return
         self.recvEvent(event)
 

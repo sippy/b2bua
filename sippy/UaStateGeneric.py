@@ -66,11 +66,31 @@ class UaStateGeneric(object):
             return handler(self, event, event.getExtraHeaders())
         return None
 
-    def _handleMediaFailure(self, event, body, callback, ex):
-        for h in (x for x in (event.on_media_failure, callback) if x is not None):
-            h(body, ex = ex)
-            return True
-        raise ex
+    def _runSdpUpdate(self, hook, body, callback):
+        # Hooks may complete inline or asynchronously. Consume completion before
+        # invoking user code, and never reinterpret a callback exception as a
+        # second media failure.
+        completed = False
+
+        def done(*args, **kwargs):
+            nonlocal completed
+            if completed:
+                return
+            completed = True
+            return callback(*args, **kwargs)
+
+        try:
+            result = hook(body, done)
+        except Exception as ex:
+            if completed:
+                raise
+            done(None, ex = ex)
+            return None
+        if completed:
+            return None
+        if result is not None:
+            completed = True
+        return result
 
     def procLocalSdpUpdate(self, event, body, callback = None):
         if body is None or self.ua.on_local_sdp_change is None:
@@ -78,11 +98,7 @@ class UaStateGeneric(object):
         if not self.ua.should_update_local_sdp(body):
             return False
         cb = partial(self.ua.delayed_local_sdp_update, event) if callback is None else callback
-        try:
-            body = self.ua.on_local_sdp_change(body, cb)
-        except Exception as e:
-            return self._handleMediaFailure(event, body, callback, e)
-        return body is None
+        return self._runSdpUpdate(self.ua.on_local_sdp_change, body, cb) is None
 
     def procRemoteSdpUpdate(self, event, body, msg, callback = None):
         if body is None:
@@ -90,14 +106,25 @@ class UaStateGeneric(object):
             return False
         if self.ua.on_remote_sdp_change is not None:
             cb = partial(self.ua.delayed_remote_sdp_update, event) if callback is None else callback
-            try:
-                body = self.ua.filter_remote_sdp(body, cb)
-            except Exception as e:
-                return self._handleMediaFailure(event, body, callback, e)
+            body = self._runSdpUpdate(self.ua.filter_remote_sdp, body, cb)
             if body is None:
                 return True
         self.ua.rSDP = body.getCopy()
         return False
+
+    def _lateMediaFailure(self, event, body, ex):
+        if self.ua is None or self.ua.state is not self:
+            return
+        if isinstance(ex, SdpHandlingErrors):
+            failure = CCEventFail((ex.code, ex.msg), rtime = event.rtime, origin = self.ua.origin)
+            failure.reason_rfc3326 = ex.getReason()
+        else:
+            failure = CCEventFail((502, 'Bad Gateway'), rtime = event.rtime, origin = self.ua.origin)
+            failure.setWarning(str(ex))
+        # A final INVITE response has already been sent/received: terminate the
+        # dialog, including any pending outbound ACK, and notify the other leg.
+        self.ua.recvEvent(failure)
+        self.ua.emitEvent(failure)
 
     def _getRequestAlso(self, req):
         if req.countHFs('also') > 0:
