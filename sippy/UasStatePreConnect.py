@@ -14,6 +14,7 @@ from sippy.CCEvents import (CCEventConnect, CCEventDisconnect, CCEventFail,
                             CCEventInfo, CCEventRedirect, CCEventUpdate)
 
 class UasStatePreConnect(UaStateGeneric):
+    _ACK_MEDIA_PENDING = object()
     sname = 'PreConnect(UAS)'
     connected = True
 
@@ -21,15 +22,16 @@ class UasStatePreConnect(UaStateGeneric):
         super().__init__(ua)
         self.ua.branch = None
         self.pending_ev_update = None
-        self._ack_connected_state = None
+        self._ack_received = False
 
     def _ackMediaDone(self, event, body, ex = None):
-        if self.ua is None or self.ua.state is None or self.ua.state not in (self, self._ack_connected_state):
+        if self.ua is None or self.ua.state is not self:
             return
         if ex is not None:
-            self.ua.state._lateMediaFailure(event, body, ex)
+            self._lateMediaFailure(event, body, ex)
             return
-        self.ua.delayed_remote_sdp_update(event, body)
+        self.ua.rSDP = body.getCopy()
+        self._finishAck(event)
 
     def confirm_ack(self, req):
         body = req.getBody()
@@ -41,9 +43,11 @@ class UasStatePreConnect(UaStateGeneric):
         self.ua.connect_ts = req.rtime
         for callback in self.ua.conn_cbs:
             callback(self.ua, req.rtime, self.ua.origin)
+        if self.ua.state is not self:
+            return None
         cb = partial(self._ackMediaDone, event)
         if self.procRemoteSdpUpdate(event, body, req, callback = cb):
-            return None
+            return self._ACK_MEDIA_PENDING
         return event
 
     recv_request_handlers = {
@@ -55,19 +59,24 @@ class UasStatePreConnect(UaStateGeneric):
     }
 
     def recvACK(self, req):
-        if self.ua.state is not self:
+        if self.ua.state is not self or self._ack_received:
             return
+        self._ack_received = True
         event = self.confirm_ack(req)
+        if event is not self._ACK_MEDIA_PENDING:
+            self._finishAck(event)
+
+    def _finishAck(self, event):
         # confirm_ack may change state through a callback (e.g. disconnect).
         if self.ua.state is not self:
             return
+        pending = self.pending_ev_update
         self.ua.changeState((self.ua.UaStateConnected,))
-        self._ack_connected_state = self.ua.state
+        connected = self.ua.state
         if event is not None:
-            self.ua.emitEvent(event)
-        if self.pending_ev_update is not None:
-            pending = self.pending_ev_update
-            self.pending_ev_update = None
+            # INFO may have advanced the event sequence during SDP processing.
+            self.ua.emitEvent(event.getCopy())
+        if pending is not None and self.ua.state is connected:
             self.ua.recvEvent(pending)
 
     def _recvEventUpdate(self, event, eh):
@@ -83,4 +92,5 @@ class UasStatePreConnect(UaStateGeneric):
     }
 
     def onStateChange(self, newstate):
+        self.pending_ev_update = None
         self.ua.cancelExpireTimer()

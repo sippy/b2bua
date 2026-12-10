@@ -216,6 +216,71 @@ class TestUasPreConnect(unittest.TestCase):
         self.tm.newTransaction.assert_called_once()
         self.assertEqual(self.tm.newTransaction.call_args.args[0].getMethod(), 'BYE')
 
+    def begin_ack_media(self, hook):
+        self.invite(1)
+        ack_cb = self.final_response(CCEventPreConnect((200, 'OK', sdp(4000))),
+                                     UasStatePreConnect)
+        self.events.clear()
+        self.ua.on_remote_sdp_change = hook
+        ack = self.request('ACK', 1, sdp(4002))
+        ack_cb(ack)
+        return ack_cb, ack
+
+    def test_pending_ack_media_owns_dialog_until_success(self):
+        callbacks = []
+        ack_cb, ack = self.begin_ack_media(lambda body, done: callbacks.append(done))
+        ack_cb(ack)
+        done, = callbacks
+        self.connected.assert_called_once()
+        self.ua.startCreditTimer.assert_called_once()
+        self.ua.recvEvent(CCEventUpdate(sdp(4004)))
+        latest = sdp(4006)
+        self.ua.recvEvent(CCEventUpdate(latest))
+        self.invite(2, sdp(4008))
+        self.assertEqual(self.tm.sendResponse.call_args.args[0].getSCode()[0], 491)
+        self.assertIs(type(self.ua.state), UasStatePreConnect)
+        self.tm.newTransaction.assert_not_called()
+        self.assertEqual(self.events, [])
+        self.ua.recvRequest(self.request('INFO', 3), SimpleNamespace())
+        filtered = sdp(4010)
+        done(filtered)
+        done(None, ex=ValueError('duplicate'))
+        self.assertEqual([type(e) for e in self.events], [CCEventInfo, CCEventConnect])
+        connect = self.events[-1]
+        self.assertEqual(connect.getData(), ('ACK', 'ACK', ack.getBody()))
+        self.assertEqual((connect.rtime, connect.origin), (ack.rtime, 'caller'))
+        self.assertEqual(self.ua.rSDP.localStr(), filtered.localStr())
+        self.assertIsInstance(self.ua.state, UacStateUpdating)
+        self.tm.newTransaction.assert_called_once()
+        replay = self.tm.newTransaction.call_args.args[0]
+        self.assertEqual(replay.getBody().localStr(), latest.localStr())
+
+    def test_stale_ack_completion_after_disconnect(self):
+        callbacks = []
+        self.begin_ack_media(lambda body, done: callbacks.append(done))
+        self.ua.recvEvent(CCEventUpdate(sdp(4004)))
+        self.ua.disconnect()
+        before = self.ua.rSDP
+        callbacks[0](sdp(4006))
+        self.assertIs(self.ua.rSDP, before)
+        self.assertIsInstance(self.ua.state, self.ua.UaStateDisconnected)
+        self.assertEqual([type(e) for e in self.events], [CCEventDisconnect])
+        self.tm.newTransaction.assert_called_once()
+        self.assertEqual(self.tm.newTransaction.call_args.args[0].getMethod(), 'BYE')
+
+    def test_inline_ack_completion_emits_in_connected_state(self):
+        states = []
+
+        def inline(body, done):
+            done(body)
+            states.append(type(self.ua.state))
+            return body
+
+        self.begin_ack_media(inline)
+        self.assertEqual(states, [UaStateConnected])
+        self.assertEqual([type(e) for e in self.events], [CCEventConnect])
+        self.connected.assert_called_once()
+
     def test_deferred_ack_media_failure_disconnects_once(self):
         self.invite(1)
         ack_cb = self.final_response(CCEventPreConnect((200, 'OK', sdp(4000))),
@@ -224,8 +289,9 @@ class TestUasPreConnect(unittest.TestCase):
         self.ua.on_remote_sdp_change = lambda body, done: callbacks.append(done)
         self.events.clear()
         ack_cb(self.request('ACK', 1, sdp(4002)))
-        self.assertIsInstance(self.ua.state, UaStateConnected)
+        self.assertIs(type(self.ua.state), UasStatePreConnect)
         done, = callbacks
+        self.ua.recvEvent(CCEventUpdate(sdp(4004)))
         done(None, ex=ValueError('invalid ACK media'))
         done(sdp(4004))
         self.assertIsInstance(self.ua.state, self.ua.UaStateDisconnected)

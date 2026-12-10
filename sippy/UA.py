@@ -37,9 +37,10 @@ from sippy.SipMaxForwards import SipMaxForwards
 from sippy.CCEvents import CCEventTry, CCEventFail, CCEventDisconnect, CCEventInfo
 from sippy.MsgBody import MsgBody
 from sippy.SdpBody import SdpBody
+from sippy.SdpOrigin import SdpOrigin
 from sippy.Time.MonoTime import MonoTime
 from sippy.Time.Timeout import TimeoutAbsMono
-from sippy.Exceptions.SdpParseError import SdpHandlingErrors
+from sippy.Exceptions.SdpParseError import SdpParseError
 from sippy.SipConf import SipConf
 
 class UA(object):
@@ -107,6 +108,7 @@ class UA(object):
     outbound_proxy = None
     pass_auth = False
     pending_tr = None
+    _pending_ack_offer = None
     tr = None
     late_media = False
     godead_timeout = 32.0
@@ -444,11 +446,50 @@ class UA(object):
             rval[2] = self.rUri.getTag()
         return tuple(rval)
 
+    def deferACK(self, tr, offer):
+        tr.uack = True
+        self.pending_tr = tr
+        # Keep the wire offer, not an SDP rewritten by the media hook.
+        self._pending_ack_offer = offer.getCopy()
+
+    def _rejectedAckAnswer(self, offer):
+        if offer is None or offer.getType() != 'application/sdp':
+            return None
+        try:
+            offer.parse()
+        except (ValueError, KeyError, IndexError, SdpParseError):
+            # An unparseable offer cannot be answered, but still needs its ACK.
+            return None
+        # RFC 3261 13.2.2.4: reject every offered stream before sending BYE.
+        # Do not echo the peer's ICE credentials, addresses or key material.
+        lines = ['v=0', 'o=' + str(SdpOrigin()), 's=-', 'c=IN IP4 0.0.0.0', 't=0 0']
+        for section in offer.content.sections:
+            media = section.m_header.getCopy()
+            media.port = 0
+            lines.append('m=' + str(media))
+        return MsgBody('\r\n'.join(lines) + '\r\n')
+
+    def sendPendingACK(self, body = None):
+        tr = self.pending_tr
+        if tr is None:
+            return
+        if body is None:
+            body = self._rejectedAckAnswer(self._pending_ack_offer)
+        if body is not None:
+            tr.ack.setBody(body)
+        self.global_config['_sip_tm'].sendACK(tr)
+        self.pending_tr = self._pending_ack_offer = None
+
     def filter_remote_sdp(self, body, cb):
         if self.on_remote_sdp_change is not None and body is not None:
             body.parse()
             if isinstance(body.content, SdpBody):
                 return self.on_remote_sdp_change(body, cb)
+        return body
+
+    def filter_local_sdp(self, body, cb):
+        if self.should_update_local_sdp(body):
+            return self.on_local_sdp_change(body, cb)
         return body
 
     def should_update_local_sdp(self, body):

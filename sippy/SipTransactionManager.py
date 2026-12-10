@@ -118,6 +118,9 @@ class CONFIRMED(SipTransactionState):
 class TERMINATED(SipTransactionState):
     # Transaction ended abnormally (request timeout and such)
     pass
+class ACK_READY(SipTransactionState):
+    # Final response callback can send the prepared ACK inline
+    pass
 class UACK(SipTransactionState):
     # UAC wants to generate ACK at its own discretion
     pass
@@ -495,14 +498,8 @@ class SipTransactionManager(object):
                     else:
                         t.resp_cb(msg, t)
                 return
-            # Final response - notify upper layer and remove transaction
-            if t.resp_cb is not None:
-                if t.cb_ifver == 1:
-                    t.resp_cb(msg)
-                else:
-                    t.resp_cb(msg, t)
             if t.needack:
-                # Prepare and send ACK if necessary
+                # Prepare the ACK before the callback, which may send it inline.
                 tag = msg.getHFBody('to').getTag()
                 if tag is not None:
                     t.ack.getHFBody('to').setTag(tag)
@@ -534,16 +531,26 @@ class SipTransactionManager(object):
                     t.ack.getHFBody('via').genBranch()
                 if rAddr is None:
                     rAddr = (t.address, t.userv.transport)
+                t.ack_rAddr = rAddr
+                t.ack_checksum = checksum
+                t.state = ACK_READY
+                t.teG = None
+            if t.resp_cb is not None:
+                if t.cb_ifver == 1:
+                    t.resp_cb(msg)
+                else:
+                    t.resp_cb(msg, t)
+            if t.needack:
+                if t.state == COMPLETED:  # sendACK already finished the transaction
+                    return
                 if t.uack:
                     t.state = UACK
-                    t.ack_rAddr = rAddr
-                    t.ack_checksum = checksum
                     self.l1rcache[checksum] = SipTMRetransmitO()
                     t.teG = Timeout(self.timerG, 64, 1, t)
                     return
-                self.transmitReq(t, t.ack, rAddr[0], checksum)
-            else:
-                self.l1rcache[checksum] = SipTMRetransmitO()
+                self._finishACK(t)
+                return
+            self.l1rcache[checksum] = SipTMRetransmitO()
             del self.tclient[t.tid]
             t.cleanup()
 
@@ -855,9 +862,13 @@ class SipTransactionManager(object):
             # Upper layer has called sendACK earlier than we generated response
             t.uack = False
             return
-        assert t.state == UACK and t.teG is not None, \
+        assert t.state == ACK_READY or (t.state == UACK and t.teG is not None), \
           f'BUG: sendACK() wrong state: {t.state=}'
-        if t.teG != None:
+        self._finishACK(t)
+
+    def _finishACK(self, t):
+        t.state = COMPLETED
+        if t.teG is not None:
             t.teG.cancel()
             t.teG = None
         self.transmitReq(t, t.ack, t.ack_rAddr[0], t.ack_checksum)

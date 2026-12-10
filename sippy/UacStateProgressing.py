@@ -52,14 +52,7 @@ class UacStateProgressing(UaStateGeneric):
             if code < 200:
                 self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
             else:
-                if (t := self.ua.pending_tr) is not None:
-                    assert t.uack, f'{t.uack=} {t.state=}'
-                    try:
-                        self.ua.global_config['_sip_tm'].sendACK(t)
-                    except Exception as ex:
-                        ex.add_note(f'{t.state=}')
-                        raise
-                    self.ua.pending_tr = None
+                self.ua.sendPendingACK()
                 if code < 300:
                     self.genBYE()
             self.ua.setDisconnectTs(resp.rtime)
@@ -127,8 +120,7 @@ class UacStateProgressing(UaStateGeneric):
                 rval = (self.ua.UaStateConnected, self.ua.conn_cbs, resp.rtime, self.ua.origin)
             else:
                 event = CCEventPreConnect(scode, rtime = resp.rtime, origin = self.ua.origin)
-                tr.uack = True
-                self.ua.pending_tr = tr
+                self.ua.deferACK(tr, body)
                 rval = (self.ua.UaStateConnected,)
             cb = partial(self._responseMediaDone, resp, rval, event)
             if self.procRemoteSdpUpdate(event, body, resp, callback = cb):

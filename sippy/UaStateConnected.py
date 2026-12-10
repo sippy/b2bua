@@ -166,9 +166,7 @@ class UaStateConnected(UaStateGeneric):
         self.ua.startCreditTimer(event.rtime)
         self.ua.connect_ts = event.rtime
         self.ua.lSDP = body
-        self.ua.pending_tr.ack.setBody(body)
-        self.ua.global_config['_sip_tm'].sendACK(self.ua.pending_tr)
-        self.ua.pending_tr = None
+        self.ua.sendPendingACK(body)
         for callback in self.ua.conn_cbs:
             callback(self.ua, event.rtime, self.ua.origin)
         return None
@@ -228,7 +226,5 @@ class UaStateConnected(UaStateGeneric):
         if self.ka_tr != None:
             self.ua.global_config['_sip_tm'].cancelTransaction(self.ka_tr)
             self.ka_tr = None
-        if self.ua.pending_tr != None:
-            self.ua.global_config['_sip_tm'].sendACK(self.ua.pending_tr)
-            self.ua.pending_tr = None
+        self.ua.sendPendingACK()
         self.ua.cancelExpireTimer()

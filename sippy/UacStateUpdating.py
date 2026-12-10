@@ -92,8 +92,7 @@ class UacStateUpdating(UaStateGeneric):
                 event = CCEventConnect(scode, rtime = resp.rtime, origin = self.ua.origin)
             else:
                 event = CCEventPreConnect(scode, rtime = resp.rtime, origin = self.ua.origin)
-                tr.uack = True
-                self.ua.pending_tr = tr
+                self.ua.deferACK(tr, body)
             cb = partial(self._responseMediaDone, resp, event)
             if self.procRemoteSdpUpdate(event, body, resp, callback = cb):
                 return None
@@ -132,6 +131,7 @@ class UacStateUpdating(UaStateGeneric):
             bye_extra_headers = event.getExtraHeaders()
         else:
             bye_extra_headers = (SipHeader(body = bye_reason),)
+        self.ua.sendPendingACK()
         req = self.ua.genRequest('BYE', extra_headers = bye_extra_headers)
         self.ua.newTransaction(req)
         self.ua.cancelCreditTimer()
@@ -144,6 +144,7 @@ class UacStateUpdating(UaStateGeneric):
     def _recvEventDisconnectFailRedirect(self, event, eh):
         if not self._tr_done:
             self.ua.global_config['_sip_tm'].cancelTransaction(self.ua.tr)
+        self.ua.sendPendingACK()
         req = self.ua.genRequest('BYE', extra_headers = event.getExtraHeaders())
         self.ua.newTransaction(req)
         self.ua.cancelCreditTimer()
@@ -157,6 +158,5 @@ class UacStateUpdating(UaStateGeneric):
     }
 
     def onStateChange(self, newstate):
-        if newstate != self.ua.UaStateConnected and self.ua.pending_tr is not None:
-            self.ua.global_config['_sip_tm'].sendACK(self.ua.pending_tr)
-            self.ua.pending_tr = None
+        if newstate != self.ua.UaStateConnected:
+            self.ua.sendPendingACK()

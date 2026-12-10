@@ -9,6 +9,7 @@
 
 import unittest
 from functools import partial
+from unittest.mock import Mock
 
 from sippy.UA import UA
 from sippy.SipResponse import SipResponse
@@ -65,6 +66,7 @@ class FakeTM(object):
         self.new_tx = []
         self.responses = []
         self.acks = []
+        self.sent = []
 
     def regConsumer(self, ua, callid, compact = False):
         self.consumers.append(callid)
@@ -74,6 +76,7 @@ class FakeTM(object):
         return tr
 
     def newTransaction(self, req, laddress = None, compact = False, **kwa):
+        self.sent.append(req.getMethod())
         self.new_tx.append(req)
         return FakeTr()
 
@@ -83,6 +86,7 @@ class FakeTM(object):
 
     def sendACK(self, t):
         assert t.uack, f'BUG: sendACK() wrong state: {t.state=}'
+        self.sent.append('ACK')
         self.acks.append(t)
         t.uack = False
 
@@ -661,6 +665,39 @@ class TestLateMediaAck(unittest.TestCase):
         self.assertTrue(ua.tr.uack)
         self.assertIs(ua.pending_tr, ua.tr)
         self.assertIsInstance(ua.state, UaStateConnected)
+
+    def test_connected_ack_answer_failure_acks_before_bye(self):
+        for mode in ('inline', 'deferred', 'malformed'):
+            with self.subTest(mode=mode):
+                ua, tm, events = make_ua()
+                ua.state = UaStateConnected(ua)
+                tr = FakeTr()
+                tr.ack = Mock(spec=SipRequest)
+                offer = MsgBody(SDP + 'm=video 4002 RTP/AVP 96\r\na=ice-pwd:secret\r\n')
+                ua.deferACK(tr, offer)
+                callbacks = []
+                def hook(body, done):
+                    if mode == 'inline':
+                        raise ValueError('bad answer')
+                    callbacks.append(done)
+                ua.on_local_sdp_change = hook
+                body = MsgBody('v=0\r\n' if mode == 'malformed' else SDP)
+                ua.recvEvent(CCEventConnect((200, 'OK', body)))
+                if mode == 'deferred':
+                    self.assertEqual(tm.sent, [])
+                    done, = callbacks
+                    done(None, ex=ValueError('bad answer'))
+                    done(None, ex=ValueError('duplicate'))
+                self.assertEqual(tm.sent, ['ACK', 'BYE'])
+                self.assertEqual([type(e) for e in events], [CCEventFail])
+                self.assertIsNone(ua.pending_tr)
+                self.assertIsInstance(ua.state, UaStateDisconnected)
+                tr.ack.setBody.assert_called_once()
+                answer, = tr.ack.setBody.call_args.args
+                answer.parse()
+                self.assertEqual([str(s.m_header) for s in answer.content.sections],
+                                 ['audio 0 RTP/AVP 0', 'video 0 RTP/AVP 96'])
+                self.assertNotIn('ice-pwd', answer.localStr())
 
     def test_ack_on_state_change_from_updating(self):
         ua, tm, events = make_ua()

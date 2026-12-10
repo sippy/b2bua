@@ -95,10 +95,8 @@ class UaStateGeneric(object):
     def procLocalSdpUpdate(self, event, body, callback = None):
         if body is None or self.ua.on_local_sdp_change is None:
             return False
-        if not self.ua.should_update_local_sdp(body):
-            return False
         cb = partial(self.ua.delayed_local_sdp_update, event) if callback is None else callback
-        return self._runSdpUpdate(self.ua.on_local_sdp_change, body, cb) is None
+        return self._runSdpUpdate(self.ua.filter_local_sdp, body, cb) is None
 
     def procRemoteSdpUpdate(self, event, body, msg, callback = None):
         if body is None:
@@ -196,6 +194,7 @@ class UaStateGeneric(object):
 
     def _recvEventDisconnectFailRedirect(self, event, eh, redirect = None):
         #print('event', event, 'received in the Connected state sending BYE')
+        self.ua.sendPendingACK()
         if redirect is not None and self.ua.useRefer:
             req = self.ua.genRequest('REFER', extra_headers = eh)
             also = SipReferTo(address = redirect)
