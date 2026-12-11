@@ -44,18 +44,37 @@ jobs:
         echo "PYTHON_CMD=python${PYTHON_VER}" >> $GITHUB_ENV
 
     - name: Install dependencies
+      # NOTE: requirements.txt pins sip25519-km==0.1.0 (the standalone
+      # offline key-management package).  This branch's CI passes only
+      # AFTER that version is published to PyPI (release order:
+      # sippy/sip25519 km/v0.1.0 first, then this B2BUA).  No local
+      # paths or fallbacks: the pin is immutable and PyPI-only.
       run: |
         ${PYTHON_CMD} -m pip install --upgrade pip
         pip install --upgrade setuptools wheel
         pip install -r requirements.txt
 
     - name: Build, Install & Test
+      # Full suite (includes the sip25519-km compat-shim tests:
+      # historical import names + lazy X-only startup).
       run: |
         ${PYTHON_CMD} setup.py build
         ${PYTHON_CMD} setup.py sdist
         sudo "`which ${PYTHON_CMD}`" setup.py install
         pip install dist/sippy*.gz
         ${PYTHON_CMD} -m unittest
+
+    - name: X-only startup check (fresh interpreter)
+      # import sippy.UA must not load the Ristretto255 core, the CLI,
+      # or keygen (multiprocessing); only the X25519 side is allowed.
+      run: |
+        ${PYTHON_CMD} -c "
+        import sippy.UA, sys
+        bad = [m for m in ('sip25519_km.ristretto_schnorr',
+                           'sip25519_km.cli', 'sip25519_km.keygen')
+               if m in sys.modules]
+        assert not bad, bad
+        print('import sippy.UA is X-only: OK')"
 
   cache_qemu_image:
     name: Cache QEMU Image
