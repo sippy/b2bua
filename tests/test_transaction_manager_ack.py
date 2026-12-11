@@ -17,8 +17,9 @@ class TestFinalResponseACK(unittest.TestCase):
         self.server = Mock(transport='udp')
         self.peer = SimpleNamespace(address=('127.0.0.1', 5060), transport='udp')
         self.server.getSIPaddr.return_value = (self.peer.address, 'udp')
-        self.timeout = self.enterContext(patch('sippy.SipTransactionManager.Timeout',
-                                               side_effect=lambda *args: Mock()))
+        timer_patch = patch('sippy.SipTransactionManager.Timeout', side_effect=lambda *args: Mock())
+        self.timeout = timer_patch.start()
+        self.addCleanup(timer_patch.stop)
 
     def start(self, callback, method='INVITE', status='200 OK', version=2):
         headers = ('Via: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKoriginal\r\n'
