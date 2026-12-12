@@ -366,6 +366,7 @@ class CallController(object):
             # Continue the call with the trust identity.
             self.username = result.identity if result.identity is not None \
                 else self.remote_ip
+            self._late_offer_setup(rcfg, req, auth, authenticator)
             self.rDone(((), 0))
             return 'accept'
         if result.kind == 'challenge':
@@ -378,6 +379,53 @@ class CallController(object):
         self.uaA.recvEvent(CCEventFail((403, 'Auth Failed')))
         self.state = CCStateDead
         return 'reject'
+
+    def _late_offer_setup(self, rcfg, req, auth, authenticator):
+        """(Late offer, draft section 13, UAS side): when the accepted
+        INVITE is OFFERLESS (exactly-empty body on the wire) and
+        authenticated with qop=auth-int under a realm with
+        late_offer=yes, create the per-dialog late-offer state on uaA
+        (the 2xx that carries the SDP late offer gets an
+        Authentication-Info with the accepted INVITE credentials
+        unmodified + offer-proof; the dialog ACK is verified:
+        credentials byte-identical to the INVITE, exactly one
+        answer-proof, no stale/duplicate/foreign proof -- fail closed,
+        no silent fallback).  Ineligible INVITEs (pre-offered,
+        qop=auth, disabled realm) run as baseline."""
+        if not rcfg.get('late_offer'):
+            return
+        if getattr(req, 'wire_body_octets', b'') != b'':
+            return   # a pre-offered INVITE (any body): out of effect
+        qop = auth.qop
+        if isinstance(qop, (list, tuple)):
+            qop = qop[0] if qop else None
+        if qop != 'auth-int':
+            return   # the exactly-empty body must be integrity-bound
+        from sippy.Security.Sip25519.late_offer import LateOfferUAS
+        from sip25519_km.late_offer import parse_digest_params, \
+            params_to_dict
+        from sip25519_km.digest_ext import b64url_decode_canonical
+        try:
+            wire = auth.body if (auth.parsed == False
+                                 and isinstance(auth.body, str)) \
+                else str(auth)
+            params = params_to_dict(parse_digest_params(wire))
+            self.late_offer_sdp = rcfg.get('late_offer_sdp')
+            self.uaA.late_offer_uas = LateOfferUAS(
+                authenticator, params['algorithm'], wire,
+                str(req.getHFBody('call-id')),
+                req.getHFBody('from').getTag(),
+                req.getHFBody('cseq').getCSeqNum(),
+                str(req.getRURI()),
+                params['realm'], params['nonce'], params['nc'],
+                params['cnonce'], params.get('username') or '',
+                params['response'], 'auth-int',
+                b64url_decode_canonical(params['client-pubkey']),
+                authenticator.server_pubkey)
+        except Exception:
+            # A context that cannot be built must not break the call:
+            # the extension stays out of effect (baseline 2xx).
+            self.late_offer_sdp = None
 
     def _sip25519_e4(self, rcfg, event, auth):
         """Handle an R25519 prechallenge (draft 9.1).
@@ -557,6 +605,16 @@ class CallController(object):
 
     def placeOriginate(self, oroute):
         cId, cli, cld, body, auth, caller_name = self.eTry.getData()
+        # (Late offer, draft 13): when the A-leg INVITE was OFFERLESS
+        # (there is no caller media to forward) and the realm provides
+        # a default offer, the B-leg originates with that default offer
+        # so the remote endpoint answers and the A-leg 2xx can carry
+        # the actual SDP late offer (the caller then answers in the
+        # dialog ACK).
+        if body is None and \
+          getattr(self, 'late_offer_sdp', None) is not None:
+            from sippy.MsgBody import MsgBody
+            body = MsgBody(self.late_offer_sdp, 'application/sdp')
         cld = oroute.cld
         self.huntstop_scodes = oroute.params.get('huntstop_scodes', ())
         if 'static_tr_out' in self.global_config:
@@ -617,6 +675,14 @@ class CallController(object):
                 # A misconfigured credential must not break classic
                 # originate: leave the UAC inactive for this route.
                 self.uaO.setSip25519(None)
+            # (Late offer, draft 13): the UAC-side opt-in applies to
+            # every outbound sip25519 leg of this route (offerless
+            # INVITEs use qop=auth-int, the 2xx offer-proof is verified
+            # before the SDP, and the dialog ACK carries the answer-
+            # proof; fail closed).
+            if self.global_config.getdefault(
+                  '_sip25519_uac_late_offer', False):
+                self.uaO.setLateOffer(True)
         self.uaO.no_reply_time = oroute.no_reply_expires
         if self.source != oroute.params.get('outbound_proxy', None):
             self.uaO.outbound_proxy = oroute.params.get('outbound_proxy', None)
@@ -731,6 +797,90 @@ class CallController(object):
 # cleanly (unknown nonce), never accepted.
 # ---------------------------------------------------------------------------
 
+def _sip25519_bool_option(global_config, section, key):
+    """Parse a yes/no option from a config section (fail-closed on a
+    malformed value)."""
+    from sippy.Security.Sip25519.config import Sip25519ConfigError, \
+        _section_value
+    raw = _section_value(global_config, section, key)
+    if raw == '':
+        return False
+    if raw.lower() in ('1', 'yes', 'true', 'on'):
+        return True
+    if raw.lower() in ('0', 'no', 'false', 'off'):
+        return False
+    raise Sip25519ConfigError('malformed [%s] option: %s=%r (expected '
+                              'yes/no)' % (section, key, raw))
+
+def _sip25519_uac_late_offer(global_config):
+    """UAC-side late-offer (draft section 13) opt-in from the shared
+    [sip25519] section: when enabled, the outbound sip25519 legs force
+    qop=auth-int for offerless INVITEs, verify the 2xx offer-proof
+    before applying the SDP, and answer the dialog ACK with the INVITE
+    credentials unmodified + answer-proof (fail closed)."""
+    return _sip25519_bool_option(global_config, 'sip25519', 'late_offer')
+
+def _sip25519_late_offer_opts(global_config):
+    """Late-offer (draft section 13) per-realm policy options, read from
+    the SAME [sip25519] / [sip25519.<realm>] sections as the realm
+    config (shared [sip25519] values apply to every realm in its
+    'realm' list; a per-realm section overrides):
+      late_offer=yes|no       (default no) -- the UAS attaches the
+                          offer-proof to a 2xx SDP late offer for an
+                          eligible offerless authenticated INVITE and
+                          verifies the dialog-ACK answer-proof;
+      late_offer_sdp_file=<p> -- file with the default SDP offer the
+                          B-leg originates with when the A-leg INVITE is
+                          offerless (absent -> no late offer can be
+                          generated on this route even with
+                          late_offer=yes).
+    Returns {realm: {'late_offer': bool, 'late_offer_sdp': str|None}}.
+    Configuration errors raise Sip25519ConfigError (startup failure)."""
+    from sippy.Security.Sip25519.config import (
+        Sip25519ConfigError, _section_value)
+    def read(section):
+        lo = _sip25519_bool_option(global_config, section, 'late_offer')
+        sdp_file = _section_value(global_config, section,
+                                  'late_offer_sdp_file')
+        sdp = None
+        if sdp_file:
+            try:
+                with open(sdp_file, 'r') as f:
+                    sdp = f.read()
+            except OSError as e:
+                raise Sip25519ConfigError(
+                    'cannot read sip25519 late_offer_sdp_file %s: %s'
+                    % (sdp_file, e.strerror))
+            if not sdp.strip():
+                raise Sip25519ConfigError(
+                    'sip25519 late_offer_sdp_file %s is empty' % sdp_file)
+        return {'late_offer': lo, 'late_offer_sdp': sdp}
+    opts = {}
+    try:
+        has_master = global_config.has_section('sip25519')
+    except Exception:
+        has_master = False
+    if has_master:
+        shared = read('sip25519')
+        realm_list = _section_value(global_config, 'sip25519', 'realm')
+        for realm in realm_list.replace(',', ' ').split():
+            if realm:
+                opts[realm.lower()] = dict(shared)
+    try:
+        sections = global_config.sections()
+    except Exception:
+        sections = []
+    for section in sections:
+        if not section.startswith('sip25519.'):
+            continue
+        realm = section[len('sip25519.'):]
+        if not realm:
+            continue
+        if global_config.has_option(section, 'late_offer') \
+          or global_config.has_option(section, 'late_offer_sdp_file'):
+            opts[realm.lower()] = read(section)
+    return opts
+
 def _build_sip25519_realms(global_config):
     from sippy.Security.Sip25519.config import (
         sip25519_uas_realms, Sip25519ConfigError, R25519_ALGO)
@@ -741,6 +891,10 @@ def _build_sip25519_realms(global_config):
     from sippy.Security.Sip25519.auth_flow import (
         Sip25519Authenticator, ReplayState, TransactionResultCache)
     realms = {}
+    # Late-offer policy options (draft section 13) for the sip25519
+    # realms (absent -> disabled; the classic behavior is unchanged;
+    # options on a realm that is not a sip25519 realm are inert).
+    lo_opts = _sip25519_late_offer_opts(global_config)
     try:
         for realm, rcfg in sip25519_uas_realms(global_config).items():
             # ONE authenticator per configured algorithm
@@ -804,6 +958,14 @@ def _build_sip25519_realms(global_config):
         raise
     except Exception as exception:
         raise Sip25519ConfigError('sip25519 configuration: %s' % exception)
+    for realm, rcfg in realms.items():
+        o = lo_opts.get(realm)
+        if o is not None:
+            rcfg['late_offer'] = o['late_offer']
+            rcfg['late_offer_sdp'] = o['late_offer_sdp']
+        else:
+            rcfg['late_offer'] = False
+            rcfg['late_offer_sdp'] = None
     return realms
 
 def sip25519_reload_config(global_config, new_config):
@@ -853,6 +1015,8 @@ def sip25519_reload_config(global_config, new_config):
                 a.trust = nrcfg['trust']
     global_config['_sip25519_realms'] = new_realms
     global_config['_sip25519_uac'] = new_uac
+    global_config['_sip25519_uac_late_offer'] = \
+        _sip25519_uac_late_offer(new_config)
     return (True, 'sip25519 reload ok: %d realm(s)' % len(new_realms))
 
 class CallMap(object):
@@ -888,6 +1052,9 @@ class CallMap(object):
             raise
         except Exception as exception:
             raise Sip25519ConfigError('sip25519 uac configuration: %s' % exception)
+        # UAC-side late-offer (draft section 13) opt-in (default off).
+        global_config['_sip25519_uac_late_offer'] = \
+            _sip25519_uac_late_offer(global_config)
         # SIGHUP keeps the historical, unconditional
         # disconnect-all semantics (operator-visible signal semantics
         # must not depend on whether a sip25519 section is present).

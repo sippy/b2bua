@@ -698,9 +698,9 @@ class Sip25519UAC(object):
         return sorted(common)[0]
 
     def handle_challenge(self, challenge, peer, realm, method,
-                         request_uri, body_octets = b'', nc = None,
-                         client_challenge = None, server_response = None,
-                         qop_list = None):
+                          request_uri, body_octets = b'', nc = None,
+                          client_challenge = None, server_response = None,
+                          qop_list = None, qop_override = None):
         """Build the Authorization parameter dict for a received
         sip25519 challenge (SipWWWAuthenticate, parsed).
 
@@ -740,8 +740,27 @@ class Sip25519UAC(object):
         if challenge.realm != realm:
             raise AuthFlowError('challenge realm does not match expected '
                                 'realm')
-        # 4. qop selection.
-        qop = self.select_qop(challenge.qop, bool(body_octets))
+        # 4. qop selection.  qop_override (the late-offer extension,
+        # draft section 13): the caller forces qop=auth-int so the
+        # EXACTLY-EMPTY INVITE body is integrity-bound (eligibility).
+        # The forced qop must be one the challenge offers; otherwise
+        # fail closed (no silent downgrade to a non-eligible qop).
+        if qop_override is not None:
+            if qop_override != 'auth-int':
+                raise AuthFlowError('qop_override must be auth-int')
+            offered = set()
+            cq = challenge.qop
+            if isinstance(cq, (list, tuple)):
+                offered = set(cq)
+            elif isinstance(cq, str):
+                offered = set(x.strip() for x in cq.split(','))
+            if qop_override not in offered:
+                raise AuthFlowError(
+                    'challenge does not offer the required qop=%s'
+                    % qop_override)
+            qop = qop_override
+        else:
+            qop = self.select_qop(challenge.qop, bool(body_octets))
         # 5. nc: explicit or from the per-nonce counter.
         nonce = challenge.nonce
         if not isinstance(nonce, str) or not nonce:
@@ -785,10 +804,10 @@ class Sip25519UAC(object):
         return params
 
     def build_authorization_header(self, challenge, peer, realm, method,
-                                   request_uri, body_octets = b'', nc = None,
-                                   client_challenge = None,
-                                   server_response = None,
-                                   qop_list = None):
+                                    request_uri, body_octets = b'', nc = None,
+                                    client_challenge = None,
+                                    server_response = None,
+                                    qop_list = None, qop_override = None):
         """As above, returning an SipAuthorization header object
         (additive client-pubkey extension parameter included).  When the
         UAC has no username, the username parameter is omitted entirely
@@ -796,10 +815,11 @@ class Sip25519UAC(object):
         carry a spurious token)."""
         from sippy.SipAuthorization import SipAuthorization
         params = self.handle_challenge(challenge, peer, realm, method,
-                                       request_uri, body_octets, nc=nc,
-                                       client_challenge = client_challenge,
-                                       server_response = server_response,
-                                       qop_list = qop_list)
+                                        request_uri, body_octets, nc=nc,
+                                        client_challenge = client_challenge,
+                                        server_response = server_response,
+                                        qop_list = qop_list,
+                                        qop_override = qop_override)
         if params.get('username'):
             header = SipAuthorization(
                 username=params['username'], uri=request_uri,
@@ -857,6 +877,11 @@ class Sip25519UACAdapter(object):
 
     # The R25519 token (plain string: no eddsa import at module load).
     ALGO_R25519 = 'R25519-SCHNORR-SHA256'
+    ALGO_HKDF = 'X25519-HKDF-SHA256'
+    ALGO_HMAC = 'X25519-HMAC-SHA256'
+    # The two X25519 schemes (late-offer key material derives from the
+    # INVITE shared secret Z; R25519 signs with the client scalar).
+    _X25519_ALGOS = (ALGO_HKDF, ALGO_HMAC)
     # Draft 4.3: >= 128 bits of client randomness; local bound <= 64 B.
     CC_LEN = 32
 
@@ -871,6 +896,9 @@ class Sip25519UACAdapter(object):
             else None
         self.qop_policy = qop_policy
         self.require_server_proof = bool(require_server_proof)
+        # Held only here (and in the wrapped uac); never logged.  Used
+        # by the late-offer key-material helpers below.
+        self.client_secret = bytes(client_secret)
         self.uac = Sip25519UAC(registry, pins, client_secret,
                                username = username, qop_policy = qop_policy,
                                require_server_proof = require_server_proof)
@@ -947,7 +975,7 @@ class Sip25519UACAdapter(object):
 
     def build(self, challenge, method, request_uri, body_octets = b'',
               nc = None, client_challenge = None, server_response = None,
-              qop_list = None):
+              qop_list = None, qop_override = None):
         """Build the Authorization header for a received challenge.
 
         ``body_octets`` MUST be the exact encoded body bytes that will be
@@ -968,7 +996,44 @@ class Sip25519UACAdapter(object):
         return self.uac.build_authorization_header(
             challenge, self.peer, realm, method, request_uri, body_octets,
             nc = nc, client_challenge = client_challenge,
-            server_response = server_response, qop_list = qop_list)
+            server_response = server_response, qop_list = qop_list,
+            qop_override = qop_override)
+
+    # ------------------------------------------------------------------
+    # Late-offer (draft section 13) client-side key material.  The
+    # shared proof core (sip25519_km.late_offer) takes explicit key
+    # material; these methods derive it from the client secret WITHOUT
+    # exposing the secret.  X25519 schemes anchor on the INVITE shared
+    # secret Z (recomputed from the PINNED server public key); R25519
+    # signs with the client scalar and verifies against the pinned
+    # server public key carried in the context.
+    # ------------------------------------------------------------------
+
+    def late_offer_verify_offer(self, ctx, offer_octets, proof_wire):
+        """Verify a 2xx offer-proof for the given late-offer context
+        (sip25519_km.late_offer.InviteContext).  Returns
+        (VALID|MISSING|INVALID, reason)."""
+        from sip25519_km import late_offer as _km
+        from sip25519_km import x25519_algs as _x
+        if ctx.algorithm in self._X25519_ALGOS:
+            z = _x.compute_z(self.client_secret, ctx.server_pubkey)
+            return _km.verify_offer_proof_x25519(
+                ctx.algorithm, ctx, offer_octets, proof_wire, z)
+        return _km.verify_offer_proof_r25519(ctx, offer_octets, proof_wire)
+
+    def late_offer_answer_proof(self, ctx, offer_octets, offer_proof_wire,
+                                answer_octets):
+        """Compute the dialog-ACK answer-proof (unpadded base64url)."""
+        from sip25519_km import late_offer as _km
+        from sip25519_km import x25519_algs as _x
+        if ctx.algorithm in self._X25519_ALGOS:
+            z = _x.compute_z(self.client_secret, ctx.server_pubkey)
+            return _km.compute_answer_proof_x25519(
+                ctx.algorithm, ctx, offer_octets, offer_proof_wire,
+                answer_octets, z)
+        return _km.compute_answer_proof_r25519(
+            ctx, offer_octets, offer_proof_wire, answer_octets,
+            self.client_secret)
 
 
 # ---------------------------------------------------------------------------
@@ -1040,7 +1105,8 @@ def r25519_prechallenge_header(client_challenge, hname='authorization'):
 
 
 def r25519_e4_challenge_action(state, adapter, challenge, hname,
-                               method, request_uri, body_octets):
+                                method, request_uri, body_octets,
+                                qop_override = None):
     """Decide the UAC action for an R25519 401/407 challenge
     on an E4 leg and compute the auth headers to attach to the next
     request.
@@ -1053,6 +1119,12 @@ def r25519_e4_challenge_action(state, adapter, challenge, hname,
           fresh bound proof is verified).
       ('abort', reason)                -- abort (no client secret ops, no
           classic fallback, no further retry).
+
+    ``qop_override`` (late offer, draft section 13): when set ('auth-int'),
+    the RE-CHALLENGED scope's credential forces qop=auth-int so the
+    exactly-empty INVITE body is integrity-bound (eligibility); the forced
+    qop must be offered by the challenge or the action aborts (no silent
+    downgrade).  Surviving scopes keep their original qop.
     """
     from sippy.Security.Sip25519.digest_ext import get_ext_params
     key = 'proxy' if hname == 'proxy-authorization' else 'server'
@@ -1088,7 +1160,8 @@ def r25519_e4_challenge_action(state, adapter, challenge, hname,
                 challenge, method, request_uri, body_octets,
                 nc=_r25519_nc_hex(nc),
                 client_challenge=scope['cc'],
-                server_response=server_response, qop_list=qop_list)
+                server_response=server_response, qop_list=qop_list,
+                qop_override=qop_override)
         except Exception:
             return ('abort', 'r25519 proof rejected / untrusted pin')
         scope.update(challenge=challenge, server_response=server_response,
@@ -1110,7 +1183,8 @@ def r25519_e4_challenge_action(state, adapter, challenge, hname,
                 challenge, method, request_uri, body_octets,
                 nc=_r25519_nc_hex(nc),
                 client_challenge=scope['cc'],
-                server_response=None, qop_list=qop_list)
+                server_response=None, qop_list=qop_list,
+                qop_override=qop_override)
         except Exception:
             return ('abort', 'r25519 credential build failed')
         scope.update(challenge=challenge, server_response=None,

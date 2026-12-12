@@ -14,6 +14,14 @@
 #   - auth_flow.py   : challenge/retry flow, UAC/UAS adapters, replay
 #                      state, nonce handling
 #   - nonce_ext.py   : nonce/replay codec and live nonce table
+#   - late_offer.py  : the authenticated offerless INVITE (late offer)
+#                      runtime glue for draft section 13 (the shared
+#                      proof core is sip25519_km.late_offer): UAC 2xx
+#                      offer-proof verification + dialog-ACK
+#                      answer-proof (INVITE credentials preserved
+#                      unmodified), UAS 2xx Authentication-Info
+#                      construction + dialog-ACK verification, fail-
+#                      closed policy, no silent fallback
 #
 # Historical import compatibility is provided by THIN LAZY SHIMS only:
 #   - `from sippy.Security.Sip25519 import <name>` resolves through the
