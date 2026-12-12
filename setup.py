@@ -23,9 +23,9 @@ setup(
             'b2bua_simple = sippy.b2bua_simple:main_func',
             'b2bua_radius = sippy.b2bua:main_func',
             'b2bua = sippy.b2bua:main_func',
-            # Offline SIP25519 key provisioning CLI
-            # (documentation/sip25519-key-cli.md).
-            'sip25519-key = sippy.Security.Sip25519.cli:main',
+            # NOTE: the offline SIP25519 key provisioning CLI (sip25519-key,
+            # documentation/sip25519-key-cli.md) is provided by the
+            # sip25519-km package; sippy registers no competing entry point.
             ],
         },
 

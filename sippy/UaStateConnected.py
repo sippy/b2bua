@@ -29,6 +29,7 @@ from functools import partial
 from sippy.Time.Timeout import Timeout
 from sippy.UaStateGeneric import UaStateGeneric
 from sippy.SipMaxForwards import SipMaxForwards
+from sippy.SipHeader import SipHeader
 from sippy.CCEvents import CCEventDisconnect, CCEventFail, CCEventRedirect, CCEventUpdate, CCEventInfo, CCEventConnect
 from sippy.SdpBody import SdpBody
 from sippy.SipTransactionManager import TRYING, RINGING
@@ -166,6 +167,29 @@ class UaStateConnected(UaStateGeneric):
         self.ua.connect_ts = event.rtime
         self.ua.lSDP = body
         self.ua.pending_tr.ack.setBody(body)
+        # (Late offer, draft 13, UAC side): the dialog ACK carries the
+        # accepted INVITE's Authorization UNMODIFIED (the same nc and
+        # the same cnonce are REUSED -- no new challenge, no new client
+        # nonce) plus the answer-proof, computed over the verified
+        # offer/proof and the EXACT answer octets about to be
+        # transmitted.  Fail closed: if the answer-proof cannot be
+        # built, the ACK goes out body-less (no media) and the leg is
+        # torn down.
+        lo = self.ua._late_offer_uac
+        if lo is not None and body is not None:
+            self.ua._late_offer_uac = None
+            try:
+                answer = body.localStr(self.ua._wire_local_addr(),
+                                       as_bytes = True)
+                ack_auth = lo.build_ack_authorization(answer)
+                # Build from the full "name: value" form so the body is a
+                # SipAuthorization (a raw string body has no
+                # getCanName/localStr).
+                self.ua.pending_tr.ack.appendHeader(
+                    SipHeader('Authorization: %s' % ack_auth))
+            except Exception:
+                self.ua.pending_tr.ack.setBody(None)
+                self.ua.disconnect(origin = 'late-offer-auth')
         self.ua.global_config['_sip_tm'].sendACK(self.ua.pending_tr)
         self.ua.pending_tr = None
         for callback in self.ua.conn_cbs:

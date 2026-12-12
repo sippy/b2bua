@@ -413,11 +413,25 @@ class TestEntryCommands(CliBase):
         self.assertEqual(out, '')
 
     def test_console_script_registered(self):
+        # The sip25519-key console script is provided by the
+        # sip25519-km package (the shared offline key-management
+        # library); sippy must pin it and register NO competing
+        # entry point of its own.
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(root, 'setup.py')) as f:
-            self.assertIn(
-                "sip25519-key = sippy.Security.Sip25519.cli:main",
-                f.read())
+        with open(os.path.join(root, 'requirements.txt')) as f:
+            self.assertIn('sip25519-km==0.1.0', f.read())
+        from importlib.metadata import distribution, entry_points
+        # sippy itself must not register a competing entry point.
+        sippy_scripts = [e.name for e in
+                         distribution('sippy').entry_points
+                         if e.group == 'console_scripts']
+        self.assertNotIn('sip25519-key', sippy_scripts)
+        eps = entry_points()
+        scripts = eps.select(group='console_scripts') if hasattr(eps, 'select') \
+            else eps.get('console_scripts', [])
+        owners = sorted(dist.name for dist in
+                        (e.dist for e in scripts if e.name == 'sip25519-key'))
+        self.assertEqual(owners, ['sip25519-km'])
 
 
 if __name__ == '__main__':

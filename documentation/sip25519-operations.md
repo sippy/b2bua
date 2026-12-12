@@ -20,6 +20,18 @@ sip25519-key generate --type ristretto255 --out server-key  # R25519-SCHNORR-SHA
 sip25519-key public --private server-key                  # canonical b64url line
 ```
 
+A Ristretto255 key can also be generated with a chosen 8-hex-digit
+lookup ID (`--target-id` + required `--max-candidates` bound,
+multi-process, independent CSPRNG streams; the ID is a lookup hint,
+not an authentication factor):
+
+```sh
+sip25519-key generate --type ristretto255 --out server-key \
+  --target-id 8f531590 --max-candidates 5000000000
+```
+
+See the [key CLI spec](sip25519-key-cli.md#ristretto255-target-key-id-generate---target-id).
+
 Manual fallback (equivalent raw material, legacy raw file form):
 
 - **X25519 secrets (clientkey / serverkey for X25519-* algorithms):**

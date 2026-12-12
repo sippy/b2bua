@@ -111,6 +111,25 @@ class UA(object):
     # are answered with the adapter, and an untrusted server key ABORTS
     # (never downgrades to classic Digest).
     sip25519_uac = None
+    # Late offer (draft section 13, revision-02): UAC-side opt-in.
+    # When True, an OFFERLESS sip25519 INVITE forces qop=auth-int over
+    # the exactly-empty body (eligibility), remembers the authenticated
+    # context, verifies the 2xx Authentication-Info offer-proof BEFORE
+    # the SDP is applied, and answers the dialog ACK with the INVITE
+    # credentials UNMODIFIED (the same nc and the same cnonce are
+    # reused -- no new challenge, no new client nonce) plus the
+    # answer-proof.  Fail closed (no silent fallback): a missing or
+    # invalid proof -> ACK the 2xx (no media), reject the media, BYE;
+    # never a new challenge and never a response to the ACK.
+    late_offer = False
+    # UAS-side per-dialog late-offer state
+    # (sippy.Security.Sip25519.late_offer.LateOfferUAS) or None; set by
+    # the application (the B2BUA route) after accepting an eligible
+    # offerless authenticated INVITE.  When set, the 2xx that carries
+    # the SDP late offer gets an Authentication-Info (accepted INVITE
+    # credentials unmodified + offer-proof) and the dialog ACK is
+    # verified (credentials byte-identical + exactly one answer-proof).
+    late_offer_uas = None
     # bounded per-call authentication attempts (replaces the blanket
     # countHFs veto); classic keeps its existing one-retry behaviour.
     MAX_AUTH_RETRIES = 3
@@ -194,6 +213,10 @@ class UA(object):
         from sippy.Security.Sip25519.auth_flow import r25519_e4_new_state
         self._r25519 = r25519_e4_new_state()
         self._r25519_prech_cseqs = {}
+        # (Late offer, draft 13, UAC side): the one-shot late-offer UAC
+        # context for the current offerless authenticated INVITE, or
+        # None (see setLateOffer).
+        self._late_offer_uac = None
         self.extra_headers = extra_headers
         self.expire_time = expire_time
         self.no_progress_time = no_progress_time
@@ -222,6 +245,16 @@ class UA(object):
         signing credential."""
         assert self.state is None, "Cannot set authentication after UA has been created"
         self.sip25519_uac = adapter
+
+    def setLateOffer(self, flag):
+        """Enable/disable the late-offer extension (draft section 13)
+        for this UAC leg.  Must be set before the leg is created (state
+        None).  When enabled, an OFFERLESS sip25519 INVITE uses
+        qop=auth-int over the exactly-empty body and the UAC verifies
+        the 2xx offer-proof before applying the SDP (fail closed: no
+        silent fallback)."""
+        assert self.state is None, "Cannot set late offer after UA has been created"
+        self.late_offer = bool(flag)
 
     def recvRequest(self, req, sip_t):
         #print('Received request %s in state %s instance %s' % (req.getMethod(), self.state, self))
@@ -333,15 +366,27 @@ class UA(object):
             self._finalize_body_for_wire(body)
             body_octets = self.lSDP.localStr(self._wire_local_addr(),
               as_bytes = True)
+        # (Late offer, draft 13): an OFFERLESS sip25519 INVITE forces
+        # qop=auth-int so the exactly-empty body is integrity-bound
+        # (eligibility); the forced qop must be offered by the challenge
+        # or the leg ABORTS (no silent downgrade to a non-eligible qop).
+        # Only the SERVER credential anchors the dialog (407/proxy
+        # challenges never carry the late-offer context).
+        lo_qop = None
+        if self.late_offer and self.lSDP is None \
+          and auth_hfname == 'authorization':
+            lo_qop = 'auth-int'
         # R25519-SCHNORR-SHA256 challenges take the E4 path
         # (server proof verification against the LOCALLY REMEMBERED
         # client-challenge before any client secret operation).
         if str(challenge.algorithm) == self.sip25519_uac.ALGO_R25519:
             return self._processR25519Challenge(
-                cseq, challenge, auth_hfname, extra_headers, body_octets)
+                cseq, challenge, auth_hfname, extra_headers, body_octets,
+                lo_qop = lo_qop)
         try:
             auth = self.sip25519_uac.build(
-                challenge, 'INVITE', str(self.rTarget), body_octets)
+                challenge, 'INVITE', str(self.rTarget), body_octets,
+                qop_override = lo_qop)
         except Exception:
             # DowngradeAbortError (untrusted server key) or any structural
             # failure: ABORT.  No secret operation was completed, no
@@ -357,11 +402,13 @@ class UA(object):
                               extra_headers = extra_headers, auth_header = auth,
                               auth_hfname = auth_hfname)
         self.newUacTransaction(req, req_extra_headers = extra_headers)
+        if lo_qop is not None:
+            self._late_offer_capture(req, challenge)
         del self.reqs[cseq]
         return True
 
     def _processR25519Challenge(self, cseq, challenge, auth_hfname,
-                                extra_headers, body_octets):
+                                 extra_headers, body_octets, lo_qop = None):
         """Answer an R25519-SCHNORR-SHA256 challenge (E4,
         draft 9.1/9.3).
 
@@ -406,7 +453,7 @@ class UA(object):
             r25519_e4_challenge_action
         action, payload = r25519_e4_challenge_action(
             state, adapter, challenge, auth_hfname, 'INVITE',
-            str(self.rTarget), body_octets)
+            str(self.rTarget), body_octets, qop_override = lo_qop)
         if action == 'abort':
             # Untrusted pin / missing-required / invalid / unbound proof
             # or bound exhausted: ABORT (no secret operation, no classic
@@ -472,8 +519,58 @@ class UA(object):
                               extra_auth_headers = rest)
         self.newUacTransaction(req, req_extra_headers = extra_headers)
         state['tx'] += 1
+        if lo_qop is not None:
+            self._late_offer_capture(req, challenge)
         del self.reqs[cseq]
         return True
+
+    def _late_offer_capture(self, req, challenge):
+        """(Late offer, draft 13, UAC side): remember the authenticated
+        OFFERLESS INVITE context (the exact Authorization wire + all
+        credentials + the PINNED challenge server-pubkey) for the 2xx
+        offer-proof verification and the dialog-ACK answer-proof.  One
+        context per leg (the dialog anchor); a request that does not
+        carry a full server credential (a prechallenge-only or
+        proxy-scope request) captures nothing."""
+        from sippy.Security.Sip25519.late_offer import LateOfferUAC
+        from sippy.Security.Sip25519.digest_ext import validate_challenge_ext
+        from sip25519_km.late_offer import parse_digest_params, params_to_dict
+        from sip25519_km.digest_ext import b64url_decode_canonical
+        if req.countHFs('authorization') == 0:
+            return
+        auth = req.getHFBody('authorization')
+        # The exact wire as transmitted: a clean-wire (parsed=False)
+        # header carries it in .body; a parsed header re-serializes
+        # canonically (parameter VALUES are what get compared later).
+        wire = auth.body if (auth.parsed == False
+                             and isinstance(auth.body, str)) else str(auth)
+        try:
+            params = params_to_dict(parse_digest_params(wire))
+            server_pubkey = validate_challenge_ext(challenge,
+                                                   self.sip25519_uac.registry)
+        except Exception:
+            return
+        if params.get('response') is None or params.get('qop') != 'auth-int' \
+          or params.get('algorithm') is None or params.get('client-pubkey') is None \
+          or params.get('nonce') is None or params.get('nc') is None \
+          or params.get('cnonce') is None or params.get('realm') is None:
+            return
+        try:
+            self._late_offer_uac = LateOfferUAC(
+                self.sip25519_uac, params['algorithm'], wire,
+                str(self.cId), self.lUri.getTag(), self.lCSeq - 1,
+                str(self.rTarget), params['realm'], params['nonce'],
+                params['nc'], params['cnonce'],
+                params.get('username') or '', params['response'],
+                'auth-int',
+                b64url_decode_canonical(params['client-pubkey']),
+                server_pubkey)
+        except Exception:
+            # A context that cannot be built must not break the call:
+            # the extension simply stays out of effect for this leg
+            # (the UAC behaves as baseline; a REQUIRED-policy peer
+            # fails closed on its own side).
+            self._late_offer_uac = None
 
     def _r25519_cleanup(self):
         """(E4): terminal / CANCEL / abort cleanup -- drop all
@@ -553,10 +650,48 @@ class UA(object):
             return
         if code >= 200 and cseq in self.reqs:
             del self.reqs[cseq]
+        # (Late offer, draft 13, UAC side): verify the 2xx
+        # Authentication-Info offer-proof BEFORE the SDP is applied.
+        # Fail closed (no silent fallback): a missing or invalid proof
+        # strips the offer (the SDP is never applied; the state machine
+        # treats the 2xx as body-less and ACKs it plain), then the leg is
+        # torn down (BYE).  Never a new challenge, never a response to
+        # the ACK, never a classic Digest reply.
+        lo = self._late_offer_uac
+        lo_failed = False
+        if lo is not None:
+            from sip25519_km.late_offer import VALID
+        if lo is not None and code >= 200 and code < 300 \
+          and method == 'INVITE' and cseq == lo.cseq \
+          and not isinstance(self.state, (self.UacStateCancelling,
+                                          self.UaStateDisconnected)):
+            self._late_offer_uac = None   # one-shot context
+            body = resp.getBody()
+            if body is not None:
+                offer = body.localStr(self._wire_local_addr(),
+                                      as_bytes = True)
+                to_tag = resp.getHFBody('to').getTag()
+                if resp.countHFs('contact') > 0:
+                    contact = str(resp.getHFBody('contact').getUrl())
+                else:
+                    contact = str(resp.ruri)
+                if resp.countHFs('authentication-info') > 0:
+                    ai_wire = str(resp.getHFBody('authentication-info'))
+                else:
+                    ai_wire = None
+                status, reason = lo.verify_offer(to_tag, contact, offer,
+                                                 ai_wire)
+                if status != VALID:
+                    # reject the media (no SDP applied), keep the
+                    # transaction-level ACK, then BYE.
+                    resp.setBody(None)
+                    lo_failed = True
         newstate = self.state.recvResponse(resp, tr)
         if newstate != None:
             self.changeState(newstate)
         self.emitPendingEvents()
+        if lo_failed:
+            self.disconnect(origin = 'late-offer-auth')
 
     def recvEvent(self, event):
         #print(self, event)
