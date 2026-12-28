@@ -224,6 +224,7 @@ class Udp_server(Network_server):
         if not isinstance(address, tuple):
             raise Exception('Invalid address, not a tuple: %s' % str(address))
         addr, port = address
+        assert 1 <= port <= 65535, f'BUG: bogus port {port}'
         if self.uopts.family == socket.AF_INET6:
             if not addr.startswith('['):
                 raise Exception('Invalid IPv6 address: %s' % addr)

@@ -29,6 +29,7 @@ from secrets import token_hex
 from sippy.SipGenericHF import SipGenericHF
 from sippy.SipConf import SipConf
 from sippy.ESipHeaderCSV import ESipHeaderCSV
+from sippy.Exceptions.SipParseError import SipParseError
 
 class SipVia(SipGenericHF):
     hf_names = ('via', 'v')
@@ -78,14 +79,17 @@ class SipVia(SipGenericHF):
             self.hostname = hcomps[0]
         if len(hcomps) == 2:
             try:
-                self.port = int(hcomps[1])
+                port = int(hcomps[1])
             except Exception as e:
                 # XXX: some bad-ass devices send us port number twice
                 # While not allowed by the RFC, deal with it
                 portparts = hcomps[1].split(':', 1)
                 if len(portparts) != 2 or portparts[0] != portparts[1]:
                     raise e
-                self.port = int(portparts[0])
+                port = int(portparts[0])
+            if port < 1 or port > 65535:
+                raise SipParseError(f'port not in range 1..65535: {port}')
+            self.port = port
         else:
             self.port = None
         self.parsed = True
