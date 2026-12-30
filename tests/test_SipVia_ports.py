@@ -49,5 +49,5 @@ class TestViaPorts(unittest.TestCase):
     def test_invalid_destination_rejected_before_queueing(self):
         server = object.__new__(Udp_server)
         for port in (0, -1, 65536, 99999):
-            with self.subTest(port=port), self.assertRaises(AssertionError):
+            with self.subTest(port=port), self.assertRaises(ValueError):
                 server.send_to(b'test', ('192.0.2.1', port))

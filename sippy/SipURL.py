@@ -25,6 +25,8 @@
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from sippy.SipConf import SipConf
+from sippy.SipPort import parse_port
+from sippy.Exceptions.SipParseError import SipParseError
 try:
     from urllib import quote, unquote
 except ImportError:
@@ -146,14 +148,18 @@ class SipURL(object):
         parseport = None
         if relaxedparser and len(hostport) == 0:
             self.host = ''
+        elif not hostport:
+            raise SipParseError('empty URI host')
         elif hostport[0] == '[':
-            # IPv6 host
+            # IPv6 host: do not silently discard text after the closing bracket.
             hpparts = hostport.split(']', 1)
+            if len(hpparts) == 2:
+                hpparts[1] = hpparts[1].rstrip(' \t')
+            if len(hpparts) != 2 or (hpparts[1] and not hpparts[1].startswith(':')):
+                raise SipParseError('malformed bracketed URI host')
             self.host = hpparts[0] + ']'
-            if len(hpparts[1]) > 0:
-                hpparts = hpparts[1].split(':', 1)
-                if len(hpparts) > 1:
-                    parseport = hpparts[1]
+            if hpparts[1]:
+                parseport = hpparts[1][1:]
         else:
             # IPv4 host
             hpparts = hostport.split(':', 1)
@@ -164,9 +170,11 @@ class SipURL(object):
                 parseport = hpparts[1]
 
         if parseport != None:
+            # An addr-spec header may have SWS before its parameter semicolon.
+            parseport = parseport.rstrip(' \t')
             try:
-                self.port = int(parseport)
-            except Exception as e:
+                self.port = parse_port(parseport, allow_zero=True)
+            except SipParseError as e:
                 # Can't parse port number, check why
                 port = parseport.strip()
                 if len(port) == 0:
@@ -179,7 +187,7 @@ class SipURL(object):
                         # Bug on the other side, work around it
                         print('WARNING: non-compliant URI detected, duplicate port number, ' \
                           'taking "%s": %s' % (pparts[0], str(self.original_uri)))
-                        self.port = int(pparts[0])
+                        self.port = parse_port(pparts[0], allow_zero=True)
                     else:
                         raise e
                 else:
@@ -311,6 +319,8 @@ class SipURL(object):
             return (self.host, SipConf.default_port)
 
     def getTAddr(self):
+        if self.port == 0:
+            raise SipParseError('zero URI port is not a usable destination')
         _t = self.transport if self.transport is not None else SipConf.default_transport
         return (self.getAddr(), _t)
 
