@@ -314,27 +314,52 @@ class SipTransactionManager(object):
                 self.l1rcache[checksum] = SipTMRetransmitO()
                 return
             t = self.tclient[tid]
-            if self.nat_traversal and resp.countHFs('contact') > 0 and not check1918(t.address[0]):
-                cbody = resp.getHFBody('contact')
-                if not cbody.asterisk:
-                    curl = cbody.getUrl()
-                    if check1918(curl.host):
-                        curl.host, curl.port = ra.address
-            if ra.transport == 'wss' and resp.countHFs('contact') > 0:
-                cbody = resp.getHFBody('contact')
-                if not cbody.asterisk:
-                    curl = cbody.getUrl()
-                    curl.host = ra.received
+            try:
+                if self.nat_traversal and resp.countHFs('contact') > 0 and not check1918(t.address[0]):
+                    cbody = resp.getHFBody('contact')
+                    if not cbody.asterisk:
+                        curl = cbody.getUrl()
+                        if check1918(curl.host):
+                            curl.host, curl.port = ra.address
+                if ra.transport == 'wss' and resp.countHFs('contact') > 0:
+                    cbody = resp.getHFBody('contact')
+                    if not cbody.asterisk:
+                        curl = cbody.getUrl()
+                        curl.host = ra.received
+                # Only final INVITE processing consumes these ACK routing fields.
+                # Validate after source-address repair, but before stopping timers.
+                if t.state in (TRYING, RINGING) and t.needack and resp.getSCode()[0] >= 200:
+                    contact = None
+                    if resp.countHFs('contact') > 0:
+                        cbody = resp.getHFBody('contact')
+                        if cbody.asterisk:
+                            raise SipParseError('wildcard Contact in INVITE response')
+                        contact = cbody.getUrl()
+                    routes = resp.getHFBodys('record-route')
+                    # ACK reverses the route set; strict and loose routing both
+                    # send to its first element, not the remote target behind it.
+                    if routes:
+                        routes[-1].getTAddr()
+                    elif contact is not None:
+                        contact.getTAddr()
+            except (SipParseError, ValueError, IndexError):
+                dump_exception(f'can\'t parse SIP response routing from {ra}', extra = lmsg)
+                self.l1rcache[checksum] = SipTMRetransmitO()
+                return
             resp.setSource(ra)
             self.incomingResponse(resp, t, checksum)
         else:
             try:
-                req = SipRequest(data_in)
+                try:
+                    req = SipRequest(data_in)
+                except (ValueError, IndexError) as ex:
+                    # Legacy URI parsers also report malformed input this way.
+                    raise SipParseError(str(ex), SipRequest._unparsed400(data_in)) from ex
                 tids = req.getTIds()
             except Exception as exception:
                 if isinstance(exception, SipParseError):
                     resp = exception.getResponse()
-                    if resp is not None:
+                    if resp is not None and not wire_bytes.startswith(b'ACK '):
                         self.transmitMsg(server, resp, ra.address, checksum)
                 dump_exception(f'can\'t parse SIP request from {ra}', extra = lmsg)
                 self.l1rcache[checksum] = SipTMRetransmitO()
@@ -352,15 +377,25 @@ class SipTransactionManager(object):
             if 'rport' in via0.params or req.nated:
                 via0.params['rport'] = str(rport)
 
+            def reject_routing():
+                if req.getMethod() != 'ACK':
+                    try:
+                        response = req.genResponse(400, 'Bad Request')
+                    except (SipParseError, ValueError, IndexError):
+                        response = SipRequest._unparsed400(data_in)
+                    if response is not None:
+                        self.transmitMsg(server, response, ra.address, checksum)
+                dump_exception(f'can\'t parse SIP request routing from {ra}', extra = lmsg)
+                self.l1rcache[checksum] = SipTMRetransmitO()
+
             def usable_contact():
                 return req.countHFs('contact') > 0 and req.countHFs('via') == 1
 
             def get_contact():
                 try:
                     return req.getHFBody('contact')
-                except Exception:
-                    dump_exception(f'can\'t parse SIP request from {ra}', extra = lmsg)
-                    self.l1rcache[checksum] = SipTMRetransmitO()
+                except (SipParseError, ValueError, IndexError):
+                    reject_routing()
                     return None
 
             if self.nat_traversal and usable_contact():
@@ -375,6 +410,25 @@ class SipTransactionManager(object):
                 if not cbody.asterisk:
                     curl = cbody.getUrl()
                     curl.host = ra.received
+            # Initial UAS INVITE handling consumes the first Contact and route set.
+            # Keep unused headers lazy; validate repaired targets before allocation.
+            if req.getMethod() == 'INVITE':
+                try:
+                    contact = None
+                    if req.countHFs('contact') > 0:
+                        cbody = req.getHFBody('contact')
+                        if cbody.asterisk:
+                            raise SipParseError('wildcard Contact in INVITE request')
+                        contact = cbody.getUrl()
+                    routes = req.getHFBodys('record-route')
+                    # UAS dialog routing keeps received Record-Route order.
+                    if routes:
+                        routes[0].getTAddr()
+                    elif contact is not None:
+                        contact.getTAddr()
+                except (SipParseError, ValueError, IndexError):
+                    reject_routing()
+                    return
             req.setSource(ra)
             def ex_sendResponse(r):
                 self.transmitMsg(server, r, r.getHFBody('via').getTAddr(), checksum, call_id)
@@ -871,9 +925,11 @@ class SipTransactionManager(object):
         if t.teG is not None:
             t.teG.cancel()
             t.teG = None
-        self.transmitReq(t, t.ack, t.ack_rAddr[0], t.ack_checksum)
-        del self.tclient[t.tid]
-        t.cleanup()
+        try:
+            self.transmitReq(t, t.ack, t.ack_rAddr[0], t.ack_checksum)
+        finally:
+            del self.tclient[t.tid]
+            t.cleanup()
 
     def shutdown(self):
         self.cp_timer.cancel()

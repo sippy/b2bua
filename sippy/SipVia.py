@@ -30,6 +30,7 @@ from sippy.SipGenericHF import SipGenericHF
 from sippy.SipConf import SipConf
 from sippy.ESipHeaderCSV import ESipHeaderCSV
 from sippy.Exceptions.SipParseError import SipParseError
+from sippy.SipPort import parse_port
 
 class SipVia(SipGenericHF):
     hf_names = ('via', 'v')
@@ -72,23 +73,26 @@ class SipVia(SipGenericHF):
             self.params[sparam[0]] = val
         if hcomps[0].startswith('['):
             hcomps = hcomps[0].split(']', 1)
+            if len(hcomps) == 2:
+                hcomps[1] = hcomps[1].strip(' \t')
+            if len(hcomps) != 2 or (hcomps[1] and not hcomps[1].startswith(':')):
+                raise SipParseError('malformed bracketed Via host')
             self.hostname = hcomps[0] + ']'
             hcomps = hcomps[1].split(':', 1)
         else:
             hcomps = hcomps[0].split(':', 1)
-            self.hostname = hcomps[0]
+            self.hostname = hcomps[0].rstrip(' \t')
         if len(hcomps) == 2:
+            hcomps[1] = hcomps[1].strip(' \t')
             try:
-                port = int(hcomps[1])
-            except Exception as e:
+                port = parse_port(hcomps[1])
+            except SipParseError as e:
                 # XXX: some bad-ass devices send us port number twice
                 # While not allowed by the RFC, deal with it
                 portparts = hcomps[1].split(':', 1)
                 if len(portparts) != 2 or portparts[0] != portparts[1]:
                     raise e
-                port = int(portparts[0])
-            if port < 1 or port > 65535:
-                raise SipParseError(f'port not in range 1..65535: {port}')
+                port = parse_port(portparts[0])
             self.port = port
         else:
             self.port = None
@@ -151,9 +155,7 @@ class SipVia(SipGenericHF):
     def getTAddr(self):
         rport = self.params.get('rport', None)
         if rport != None:
-            rport = int(rport)
-            if rport <= 0:
-                rport = None
+            rport = parse_port(rport)
         if rport == None:
             rport = self.getAddr()[1]
             if rport == None:
